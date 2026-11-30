@@ -133,7 +133,8 @@ export async function counselorWorkspace(shell, data, ui) {
   classInput.addEventListener("change", () => { studentInput.value = ""; updateChoices(); detail.replaceChildren(); });
   studentInput.addEventListener("change", showSelected);
   updateChoices();
-  shell.replaceChildren(pageHead("COUNSELOR", title, "管理本年级学生档案与培养进度。", greeting()), tools,
-    panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" })), summary,
-      make("div", { className: "form-grid" }, major, cls, student), batch, detail));
+  const records = panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" })), summary,
+    make("div", { className: "form-grid counselor-filters" }, major, cls, student), batch, detail);
+  records.classList.add("counselor-records");
+  shell.replaceChildren(pageHead("COUNSELOR", title, "管理本年级学生档案与培养进度。", greeting()), tools, records);
 }

@@ -53,7 +53,37 @@
 .counselor-student-detail > .student-row-actions { margin-bottom: 16px; }
 .counselor-student-detail .page-title { font-size: clamp(24px, 3vw, 34px); }
 .counselor-student-detail .page-head { margin-bottom: 20px; padding-bottom: 18px; }
+
+/* 控制台沿用酒红品牌色，以白色工作面和浅玫瑰底区分操作层次。 */
+.view-admin { --console-soft: #faf4f5; --console-border: #e7d8dc; --console-ink: #542c36; }
+.view-admin > .panel { border-color: var(--console-border); box-shadow: 0 3px 14px rgba(84, 44, 54, .035); }
+.view-admin .panel-head h2 { color: var(--console-ink); }
+.view-admin .btn { background: #a51f2d; border-color: #a51f2d; box-shadow: 0 2px 5px rgba(143, 26, 40, .12); }
+.view-admin .btn:hover { background: #8f1a28; border-color: #8f1a28; box-shadow: 0 3px 8px rgba(143, 26, 40, .16); }
+.view-admin .secondary { background: #fff; border-color: #d9c8cd; color: var(--console-ink); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.view-admin .secondary:hover { color: var(--accent-deep); border-color: #bb7a87; background: #f9edef; box-shadow: none; }
+.view-admin .secondary.danger { color: #a51f2d; border-color: #e5bbc3; background: #fff7f8; }
+.view-admin .secondary.danger:hover { color: #8f1a28; background: #f9e6ea; }
+.counselor-tools { background: linear-gradient(110deg, #fff 40%, #fcf6f7); }
+.counselor-tools .counselor-tool { margin-bottom: 10px; border: 1px solid var(--console-border); border-radius: 8px; background: #fff; }
+.counselor-tools .counselor-tool > summary { padding: 13px 16px; color: var(--console-ink); border-radius: 7px; }
+.counselor-tools .counselor-tool > summary::marker { color: #a51f2d; }
+.counselor-tools .counselor-tool > summary:hover { background: var(--console-soft); }
+.counselor-tools .counselor-tool[open] { border-color: #c88b98; }
+.counselor-tools .counselor-tool[open] > summary { color: #8f1a28; background: #f9edef; border-bottom: 1px solid #ebd8dd; border-radius: 7px 7px 0 0; }
+.counselor-tools .counselor-tool-content { padding: 18px 16px; }
+.counselor-filters { padding: 18px; margin: 18px 0; border: 1px solid var(--console-border); border-radius: 8px; background: var(--console-soft); }
+.counselor-filters .field { color: var(--console-ink); }
+.counselor-filters .field:last-child { grid-column: 1 / -1; margin-bottom: 0; }
+.counselor-records > .counselor-tool { border: 1px solid var(--console-border); border-radius: 8px; padding: 0 16px; background: #fdfafb; }
+.counselor-records > .counselor-tool > summary { color: var(--console-ink); }
+.counselor-batch-item { padding: 5px 10px; border: 1px solid #eee4e7; border-radius: 6px; background: #fff; }
+.counselor-batch-item:has(input:checked) { color: #8f1a28; background: #f9edef; border-color: #c88b98; }
+.counselor-batch-item input { accent-color: #a51f2d; }
+.counselor-student-detail > .student-row-actions { padding-bottom: 16px; border-bottom: 1px solid var(--console-border); }
 @media (max-width: 767px) {
+  .counselor-filters { padding: 14px; }
+  .counselor-tools .counselor-tool-content { padding: 14px; }
   .counselor-tool-content .inline-form > * { min-width: 0; max-width: 100%; }
   .student-row-actions > .secondary { width: auto; }
 }
