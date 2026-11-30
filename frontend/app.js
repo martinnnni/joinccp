@@ -7,6 +7,7 @@ import { fileExtension, materialAccept, maxBatchBytes, maxFileBytes, normalizedA
 import { decodeImage, processImage, rotateScan, validCrop } from "./scan.js";
 import { expandZip } from "./zip.js";
 import { updateWatermark, watermarkInspector } from "./watermark.js";
+import { counselorWorkspace } from "./counselor.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -218,7 +219,10 @@ function recordActivity(event) {
 }
 let lastVisitedPage;
 let pendingScroll = null;
-function navigate(page) { location.hash = page; render(); }
+function navigate(page) {
+  if (location.hash === "#" + page) render();
+  else location.hash = page;
+}
 function nav() {
   navigation.replaceChildren();
   if (me) navigation.append(make("span", { className: "nav-label", text: me.role === "student" ? "学生工作区" : "党务工作区" }));
@@ -1667,6 +1671,10 @@ function adminPage() {
   (async () => { try {
     const filters = new URLSearchParams(location.search);
     const data = await api("/api/admin/dashboard?" + filters);
+    if (me.role === "counselor") {
+      await counselorWorkspace(shell, data, { make, panel, pageHead, api, post, field, select, button, feedback, busy, actionDialog, openMentor, showStudent, greeting: adminGreeting, title: adminTitle });
+      return;
+    }
     const collegeChoices = data.colleges.map(x => [x.id, x.name]);
     const gradeChoices = data.grades.map(x => [x.id, x.name]);
     const gradeName = id => (data.grades.find(g => g.id === id)?.name || "");
@@ -1926,11 +1934,11 @@ function adminPage() {
   } catch (error) { shell.replaceChildren(pageHead(adminCode, adminTitle, "", adminGreeting()), notice(error.message, "error")); } })();
   return shell;
 }
-function showStudent(student, data) {
+function showStudent(student, data, target = root, onBack = () => navigate("admin"), onSaved = null) {
   const orgLine = [student.college_name, student.grade_name, student.major_name, student.class_name].filter(Boolean).join(" · ") || "未分配学院/年级/专业/班级";
   const wrap = make("div", { className: "view view-student-detail" },
     pageHead("STAFF / STUDENT PROFILE", student.name + "的档案", "学号 " + student.student_no + " · " + orgLine),
-    button("← 返回工作台", () => navigate("admin"), "secondary"));
+    button("← 返回工作台", onBack, "secondary"));
   const classChoices = (me.role === "admin" ? data.classes : data.classes.filter(c => (data.majors.find(m => m.id === c.major_id)?.grade_id) === me.grade_id)).map(x => [x.id, (data.majors.find(m => m.id === x.major_id)?.name || "") + " · " + x.name]);
   const profileForm = make("form", { className: "form-grid" },
     select("班级", "classId", classChoices, student.class_id),
@@ -1941,7 +1949,7 @@ function showStudent(student, data) {
   profileForm.addEventListener("submit", async event => {
     event.preventDefault();
     const release = busy(profileForm);
-    try { await post("/api/admin/students/" + student.id + "/profile", formData(profileForm)); feedback(profileForm, "基本资料已更新", "success"); }
+    try { await post("/api/admin/students/" + student.id + "/profile", formData(profileForm)); if (onSaved) await onSaved(); feedback(profileForm, "基本资料已更新", "success"); }
     catch (error) { feedback(profileForm, error.message); }
     finally { release(); }
   });
@@ -1950,7 +1958,14 @@ function showStudent(student, data) {
     make("button", { className: "btn", type: "submit", text: "保存节点" }));
   nodeForm.addEventListener("submit", async event => {
     event.preventDefault();
-    try { await post("/api/admin/students/" + student.id, formData(nodeForm)); feedback(nodeForm, "节点已更新", "success"); }
+    try {
+      await post("/api/admin/students/" + student.id, formData(nodeForm));
+      if (onSaved) await onSaved();
+      const node = data.nodes.find(item => item.slug === nodeForm.elements.nodeSlug.value);
+      const choices = data.materials.filter(item => item.stage_slug === (node?.stage_slug || student.current_stage_slug));
+      materialForm.elements.materialId.replaceChildren(...choices.map(item => make("option", { value: item.id, text: item.name })));
+      feedback(nodeForm, "节点已更新", "success");
+    }
     catch (error) { feedback(nodeForm, error.message); }
   });
   const materialChoices = data.materials.filter(x => x.stage_slug === student.current_stage_slug);
@@ -1979,7 +1994,7 @@ function showStudent(student, data) {
     panel(make("div", { className: "panel-head" }, make("h2", { text: "材料状态" })), materialForm),
     filesPanel,
     panel(make("div", { className: "panel-head" }, make("h2", { text: "站内通知" })), notificationForm));
-  root.replaceChildren(wrap);
+  target.replaceChildren(wrap);
   (async () => { try {
     const result = await api("/api/admin/students/" + student.id + "/files");
     const table = make("table", { className: "data" },
