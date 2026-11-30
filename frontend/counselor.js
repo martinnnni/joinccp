@@ -98,9 +98,16 @@ export async function counselorWorkspace(shell, data, ui) {
     }, "通知已发送");
   });
   const deadlineForm = make("form", { className: "inline-form" }, select("材料", "materialId", data.materials.map(m => [m.id, m.name])),
-    field("截止时间", "deadline", "text", true), make("button", { type: "submit", className: "btn", text: "保存截止时间" }));
-  deadlineForm.elements.deadline.placeholder = "YYYY-MM-DD 或 YYYY-MM-DD HH:MM";
-  deadlineForm.addEventListener("submit", event => { event.preventDefault(); run(deadlineForm, () => post("/api/admin/materials/deadline", Object.fromEntries(new FormData(deadlineForm))), "截止时间已保存"); });
+    field("截止日期", "deadlineDate", "date", true), field("时间（北京时间）", "deadlineTime", "text", true, "23:59"), make("button", { type: "submit", className: "btn", text: "保存截止时间" }));
+  deadlineForm.elements.deadlineDate.addEventListener("click", () => { try { deadlineForm.elements.deadlineDate.showPicker?.(); } catch {} });
+  deadlineForm.elements.deadlineTime.placeholder = "例如 18:30";
+  deadlineForm.elements.deadlineTime.pattern = "([01][0-9]|2[0-3]):[0-5][0-9]";
+  deadlineForm.elements.deadlineTime.maxLength = 5;
+  deadlineForm.elements.deadlineTime.title = "请输入24小时制时间，例如18:30";
+  deadlineForm.addEventListener("submit", event => { event.preventDefault(); run(deadlineForm, () => {
+    const values = Object.fromEntries(new FormData(deadlineForm));
+    return post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime });
+  }, "截止时间已保存"); });
   const addForm = make("form", { className: "inline-form" }, field("姓名", "name"), field("学号", "studentNo"), select("班级", "classId", classChoices()),
     make("button", { type: "submit", className: "btn", text: "添加学生" }));
   addForm.addEventListener("submit", event => { event.preventDefault(); run(addForm, async () => {

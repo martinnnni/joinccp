@@ -1866,14 +1866,20 @@ function adminPage() {
     });
     const deadlineForm = make("form", { className: "inline-form" },
       select("材料", "materialId", data.materials.map(x => [x.id, x.name])),
-      field("截止时间", "deadline", "text", true, ""),
+      field("截止日期", "deadlineDate", "date", true),
+      field("时间（北京时间）", "deadlineTime", "text", true, "23:59"),
       make("button", { className: "btn", type: "submit", text: "设置截止" }));
-    deadlineForm.querySelector("[name=deadline]").placeholder = "YYYY-MM-DD 或 YYYY-MM-DD HH:MM";
+    deadlineForm.elements.deadlineDate.addEventListener("click", () => { try { deadlineForm.elements.deadlineDate.showPicker?.(); } catch {} });
+    deadlineForm.elements.deadlineTime.placeholder = "例如 18:30";
+    deadlineForm.elements.deadlineTime.pattern = "([01][0-9]|2[0-3]):[0-5][0-9]";
+    deadlineForm.elements.deadlineTime.maxLength = 5;
+    deadlineForm.elements.deadlineTime.title = "请输入24小时制时间，例如18:30";
     deadlineForm.addEventListener("submit", async event => {
       event.preventDefault();
       const release = busy(deadlineForm);
       try {
-        const result = await post("/api/admin/materials/deadline", formData(deadlineForm));
+        const values = formData(deadlineForm);
+        const result = await post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime });
         feedback(deadlineForm, result.message, "success");
       } catch (error) { feedback(deadlineForm, error.message); }
       finally { release(); }
