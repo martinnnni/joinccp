@@ -59,11 +59,19 @@ export async function counselorWorkspace(shell, data, ui) {
   }
   async function refresh() {
     // 只读回最新业务数据，更新选择器，不重建表单、标题或当前档案。
+    const current = data.students.find(s => s.id === Number(studentInput.value));
+    const previousNode = current?.current_node_slug;
     const latest = await api("/api/admin/dashboard");
     const oldStudents = new Map(data.students.map(s => [s.id, s]));
     latest.students = latest.students.map(s => Object.assign(oldStudents.get(s.id) || {}, s));
     Object.assign(data, latest);
     updateChoices();
+    if (current && previousNode !== current.current_node_slug) {
+      const nodeSelect = detail.querySelector('select[name="nodeSlug"]');
+      if (nodeSelect) nodeSelect.value = current.current_node_slug;
+      const materialSelect = detail.querySelector('select[name="materialId"]');
+      if (materialSelect) options(materialSelect, data.materials.filter(m => m.stage_slug === current.current_stage_slug).map(m => [m.id, m.name]), "请选择材料");
+    }
     options(addForm.elements.classId, classChoices(), "请选择班级");
     options(classForm.elements.majorId, data.majors.map(m => [m.id, m.name]), "请选择专业");
     options(notifyForm.elements.target, targets(), "请选择收件范围");
