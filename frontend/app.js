@@ -1898,6 +1898,30 @@ function adminPage() {
         }, "secondary") : null,
         data.students.length ? bulkTools : null,
         data.students.length ? tableWrap(students) : make("div", { className: "empty-state" }, make("strong", { text: "尚无学生" }), "打开办公助理上传入围名单，或在上方手动添加。")));
+    if (me.role === "counselor") {
+      // 默认聚焦检索与学生档案，低频表单仍在原页面按需展开。
+      const tools = make("section", { className: "panel counselor-tools" },
+        make("div", { className: "panel-head" }, make("h2", { text: "常用工具" })),
+        make("p", { className: "small muted", text: "需要时展开；批量登记和更新也可以交给右下角办公助理。" }));
+      const labels = new Map([["发送站内通知", "发送通知"], ["材料截止时间", "设置截止时间"], ["手动添加学生", "添加学生"], ["班级设置", "班级设置"]]);
+      for (const section of [...shell.children]) {
+        const heading = section.querySelector?.(".panel-head h2");
+        const label = labels.get(heading?.textContent);
+        if (!label) continue;
+        const details = make("details", { className: "counselor-tool" }, make("summary", { text: label }));
+        const content = make("div", { className: "counselor-tool-content" });
+        for (const child of [...section.children]) if (!child.classList.contains("panel-head")) content.append(child);
+        details.append(content); tools.append(details); section.remove();
+      }
+      shell.append(tools);
+      for (const row of students.querySelectorAll("tbody tr")) {
+        const cell = row.lastElementChild;
+        const actions = [...cell.children];
+        const more = make("details", { className: "student-more" }, make("summary", { text: "更多" }),
+          make("div", { className: "student-more-actions" }, ...actions.slice(1)));
+        cell.replaceChildren(make("div", { className: "student-row-actions" }, actions[0], more));
+      }
+    }
     if (pendingScroll !== null) { window.scrollTo(0, pendingScroll); pendingScroll = null; }
   } catch (error) { shell.replaceChildren(pageHead(adminCode, adminTitle, "", adminGreeting()), notice(error.message, "error")); } })();
   return shell;

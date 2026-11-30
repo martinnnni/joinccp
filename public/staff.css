@@ -31,6 +31,26 @@
 .review-pill.approved { color: var(--success); border-color: var(--success); }
 .review-pill.returned { color: var(--accent); border-color: var(--accent); }
 
+.counselor-tools > .small { margin-bottom: 16px; }
+.counselor-tool { min-width: 0; border-top: 1px solid var(--line); }
+.counselor-tool > summary {
+  padding: 14px 2px; cursor: pointer; color: var(--ink); font-size: 15px; font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.counselor-tool[open] > summary { color: var(--accent); }
+.counselor-tool-content { min-width: 0; padding: 4px 0 18px; }
+.student-row-actions { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+.student-more { min-width: 0; }
+.student-more > summary {
+  min-height: 36px; padding: 6px 10px; cursor: pointer; color: var(--muted); font-size: 14px;
+}
+.student-more-actions { display: grid; gap: 8px; padding-top: 8px; }
+.student-more-actions .secondary { white-space: normal; }
+@media (max-width: 767px) {
+  .counselor-tool-content .inline-form > * { min-width: 0; max-width: 100%; }
+  .student-row-actions > .secondary { width: auto; }
+}
+
 @media (max-width: 700px) {
   .bulk-tools { align-items: stretch; }
   .bulk-tools .field, .bulk-tools .btn, .bulk-tools .secondary { width: 100%; }
