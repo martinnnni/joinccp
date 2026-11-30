@@ -5,6 +5,7 @@ import { extractRosterText, readStructuredStudentRoster } from "./roster.js";
 import { deriveVerifier } from "./pbkdf2.js";
 import { fileExtension, materialAccept, maxBatchBytes, maxFileBytes, normalizedAttachment, officeAccept, uploadType } from "../upload-types.js";
 import { decodeImage, processImage, rotateScan, validCrop } from "./scan.js";
+import { jpegToPdf } from "./pdf-write.js";
 import { expandZip } from "./zip.js";
 import { updateWatermark, watermarkInspector } from "./watermark.js";
 import { counselorWorkspace } from "./counselor.js";
@@ -445,7 +446,7 @@ function recordsPage(page) {
             view_forms: "打开资料下载", view_notifications: "查看通知", view_admin: "打开工作台",
             view_operations: "查看操作记录", view_recycle: "打开回收站", view_password: "打开密码设置",
             open_mentor: "打开助理", scan_crop: "生成扫描预览", scan_rotate: "旋转扫描页",
-            scan_mode: "调整扫描效果", scan_use: "采用扫描件", scan_ocr: "发起本机文字识别",
+            scan_mode: "调整扫描效果", scan_use: "采用扫描件", scan_ocr: "发起本机文字识别", scan_pdf: "扫描件转成 PDF",
             roster_edit: "修改名单行", roster_remove: "移除名单行", preview_submission: "预览提交材料",
             dialog_confirm: "确认操作", dialog_cancel: "取消操作", download_official_form: "下载公开表格",
             daily_reminders: "执行定时提醒"
@@ -1210,6 +1211,20 @@ function editScan(initialCanvas, onSelect) {
     const cached = { color: result.color };
     let selected = result.color;
     const use = button("使用扫描件", () => { recordActivity("scan_use"); onSelect(new File([selected], result.name, { type: "image/jpeg" })); cancel(); });
+    const toPdf = button("转成 PDF", async () => {
+      recordActivity("scan_pdf");
+      toPdf.disabled = true;
+      message.textContent = "正在生成 PDF…";
+      try {
+        const pdf = jpegToPdf(new Uint8Array(await selected.arrayBuffer()));
+        const name = result.name.replace(/\.(jpe?g)$/i, ".pdf");
+        onSelect(new File([pdf], name, { type: "application/pdf" }));
+        cancel();
+      } catch (error) {
+        message.textContent = error.message || "转成 PDF 失败，请重试。";
+        toPdf.disabled = false;
+      }
+    }, "secondary");
     const show = blob => {
       URL.revokeObjectURL(previewUrl);
       previewUrl = URL.createObjectURL(blob);
@@ -1220,12 +1235,12 @@ function editScan(initialCanvas, onSelect) {
     selectMode.addEventListener("change", async () => {
       const mode = selectMode.value;
       recordActivity("scan_mode");
-      selectMode.disabled = use.disabled = true;
+      selectMode.disabled = use.disabled = toPdf.disabled = true;
       try {
         cached[mode] ??= await result.enhance(mode);
         if (img.isConnected) show(cached[mode]);
       } catch (error) { message.textContent = error.message; selectMode.value = Object.keys(cached).find(key => cached[key] === selected); }
-      finally { selectMode.disabled = use.disabled = false; }
+      finally { selectMode.disabled = use.disabled = toPdf.disabled = false; }
     });
     const recognized = make("textarea", { rows: 6, "aria-label": "可编辑的识别文字" });
     const ocrStatus = make("p", { className: "small", role: "status" });
@@ -1255,7 +1270,7 @@ function editScan(initialCanvas, onSelect) {
       finally { if (engine) await engine.terminate(); ocr.disabled = false; }
     }, "secondary");
     content.replaceChildren(img, ocrStatus, resultPanel);
-    actions.replaceChildren(button("返回裁剪", () => crop(), "secondary"), selectMode, ocr, use);
+    actions.replaceChildren(button("返回裁剪", () => crop(), "secondary"), selectMode, ocr, use, toPdf);
   }
 
   crop();
