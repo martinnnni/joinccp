@@ -793,7 +793,22 @@ table.data .secondary { min-height: 36px; padding: 6px 14px; text-decoration: no
 .view-profile > .panel:first-of-type .badge { border-color: rgba(255,255,255,.55); color: #fff; }
 .view-profile > .panel:first-of-type .progress-track { background: rgba(255,255,255,.26); }
 .view-profile > .panel:first-of-type .progress-track span { background: #fff; }
-.view-profile > .metric-grid { grid-template-columns: 1fr; margin: 0; }
+.view-profile > .metric-grid { grid-template-columns: 1fr; margin: 0; position: relative; isolation: isolate; }
+.view-profile > .metric-grid::before {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  top: 50%;
+  right: 0;
+  height: 100%;
+  max-height: 560px;
+  aspect-ratio: 1;
+  transform: translate(50%, -50%);
+  background: url('/cauc-plane-watermark.png') center / contain no-repeat;
+  opacity: .24;
+  pointer-events: none;
+}
+.view-profile > .metric-grid > .metric { position: relative; z-index: 1; }
 .view-profile > .metric-grid .metric { padding: 14px 16px; }
 .view-profile > .metric-grid .metric + .metric { padding-left: 16px; border-left: 0; border-top: 1px solid var(--line); }
 .view-profile > .metric-grid .metric-value { font-size: 24px; }
