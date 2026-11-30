@@ -21,13 +21,14 @@ export async function counselorWorkspace(shell, data, ui) {
   };
   const className = item => data.classes.find(c => c.id === item.class_id)?.name || "未分班";
   const majorId = item => data.classes.find(c => c.id === item.class_id)?.major_id;
-  const classChoices = () => data.classes.map(c => [c.id, (data.majors.find(m => m.id === c.major_id)?.name || "") + " · " + c.name]);
   let visible = [];
   function updateChoices() {
-    options(majorInput, data.majors.map(m => [m.id, m.name]), "全部专业");
-    options(classInput, data.classes.filter(c => !majorInput.value || c.major_id === Number(majorInput.value)).map(c => [c.id, c.name]), "全部班级");
-    visible = data.students.filter(s => (!majorInput.value || majorId(s) === Number(majorInput.value)) && (!classInput.value || s.class_id === Number(classInput.value)));
+    options(majorInput, data.majors.map(m => [m.id, m.name]), "请先选择专业");
+    options(classInput, data.classes.filter(c => c.major_id === Number(majorInput.value)).map(c => [c.id, c.name]), majorInput.value ? "全部班级" : "请先选择专业");
+    classInput.disabled = !majorInput.value;
+    visible = data.students.filter(s => majorId(s) === Number(majorInput.value) && (!classInput.value || s.class_id === Number(classInput.value)));
     options(studentInput, visible.map(s => [s.id, s.name + " / " + s.student_no + " / " + className(s)]), visible.length ? "请选择学生查看档案" : "当前范围暂无学生");
+    studentInput.disabled = !majorInput.value || !visible.length;
     summary.textContent = "共 " + data.students.length + " 名学生，当前范围 " + visible.length + " 名。";
     const valid = new Set(data.students.map(s => s.id));
     for (const id of selected) if (!valid.has(id)) selected.delete(id);
@@ -72,9 +73,9 @@ export async function counselorWorkspace(shell, data, ui) {
       const materialSelect = detail.querySelector('select[name="materialId"]');
       if (materialSelect) options(materialSelect, data.materials.filter(m => m.stage_slug === current.current_stage_slug).map(m => [m.id, m.name]), "请选择材料");
     }
-    options(addForm.elements.classId, classChoices(), "请选择班级");
+    updateAddClasses();
     options(classForm.elements.majorId, data.majors.map(m => [m.id, m.name]), "请选择专业");
-    options(notifyForm.elements.target, targets(), "请选择收件范围");
+    updateNotifyClasses();
   }
   async function run(container, task, message) {
     const release = busy(container);
@@ -85,16 +86,22 @@ export async function counselorWorkspace(shell, data, ui) {
   function tool(label, form) {
     tools.append(make("details", { className: "counselor-tool" }, make("summary", { text: label }), make("div", { className: "counselor-tool-content" }, form)));
   }
-  const targets = () => [...data.majors.map(m => ["major:" + m.id, "专业 · " + m.name]), ...data.classes.map(c => ["class:" + c.id, "班级 · " + c.name])];
   const notifyForm = make("form", { className: "form-grid" }, field("通知标题", "title"),
     make("label", { className: "field wide" }, "通知内容", make("textarea", { name: "content", rows: 3, required: "" })),
-    select("收件范围", "target", targets()), make("button", { className: "btn", text: "发送通知", type: "submit" }));
+    select("收件专业", "notifyMajor", [["", "请先选择专业"], ...data.majors.map(m => [m.id, m.name])]),
+    select("收件班级", "notifyClass", []), make("button", { className: "btn", text: "发送通知", type: "submit" }));
+  function updateNotifyClasses() {
+    const majorId = Number(notifyForm.elements.notifyMajor.value);
+    options(notifyForm.elements.notifyClass, data.classes.filter(c => c.major_id === majorId).map(c => [c.id, c.name]), majorId ? "全部班级" : "请先选择专业");
+    notifyForm.elements.notifyClass.disabled = !majorId;
+  }
+  notifyForm.elements.notifyMajor.addEventListener("change", () => { notifyForm.elements.notifyClass.value = ""; updateNotifyClasses(); });
+  updateNotifyClasses();
   notifyForm.addEventListener("submit", event => {
     event.preventDefault(); run(notifyForm, async () => {
       const values = Object.fromEntries(new FormData(notifyForm));
-      const [type, id] = values.target.split(":");
-      if (!id) throw new Error("请选择收件范围");
-      await post("/api/admin/notifications", { title: values.title, content: values.content, audience: type === "class" ? { classId: Number(id) } : { majorId: Number(id) } });
+      if (!values.notifyMajor) throw new Error("请先选择收件专业");
+      await post("/api/admin/notifications", { title: values.title, content: values.content, audience: values.notifyClass ? { classId: Number(values.notifyClass) } : { majorId: Number(values.notifyMajor) } });
     }, "通知已发送");
   });
   const deadlineForm = make("form", { className: "inline-form" }, select("材料", "materialId", data.materials.map(m => [m.id, m.name])),
@@ -108,8 +115,17 @@ export async function counselorWorkspace(shell, data, ui) {
     const values = Object.fromEntries(new FormData(deadlineForm));
     return post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime });
   }, "截止时间已保存"); });
-  const addForm = make("form", { className: "inline-form" }, field("姓名", "name"), field("学号", "studentNo"), select("班级", "classId", classChoices()),
+  const addForm = make("form", { className: "inline-form" }, field("姓名", "name"), field("学号", "studentNo"),
+    select("学生专业", "addMajor", [["", "请先选择专业"], ...data.majors.map(m => [m.id, m.name])]), select("班级", "classId", []),
     make("button", { type: "submit", className: "btn", text: "添加学生" }));
+  function updateAddClasses() {
+    const majorId = Number(addForm.elements.addMajor.value);
+    options(addForm.elements.classId, data.classes.filter(c => c.major_id === majorId).map(c => [c.id, c.name]), majorId ? "请选择具体班级" : "请先选择专业");
+    addForm.elements.classId.disabled = !majorId;
+    addForm.elements.classId.required = true;
+  }
+  addForm.elements.addMajor.addEventListener("change", () => { addForm.elements.classId.value = ""; updateAddClasses(); });
+  updateAddClasses();
   addForm.addEventListener("submit", event => { event.preventDefault(); run(addForm, async () => {
     await post("/api/admin/students", Object.fromEntries(new FormData(addForm))); await refresh();
     addForm.elements.name.value = ""; addForm.elements.studentNo.value = "";
