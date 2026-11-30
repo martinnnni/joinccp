@@ -446,7 +446,7 @@ function recordsPage(page) {
             view_forms: "打开资料下载", view_notifications: "查看通知", view_admin: "打开工作台",
             view_operations: "查看操作记录", view_recycle: "打开回收站", view_password: "打开密码设置",
             open_mentor: "打开助理", scan_crop: "生成扫描预览", scan_rotate: "旋转扫描页",
-            scan_mode: "调整扫描效果", scan_use: "采用扫描件", scan_ocr: "发起本机文字识别", scan_pdf: "扫描件转成 PDF",
+            scan_mode: "调整扫描效果", scan_use: "采用扫描件", scan_ocr: "发起本机文字识别", scan_pdf: "扫描件转成 PDF", scan_camera: "网页内拍照",
             roster_edit: "修改名单行", roster_remove: "移除名单行", preview_submission: "预览提交材料",
             dialog_confirm: "确认操作", dialog_cancel: "取消操作", download_official_form: "下载公开表格",
             daily_reminders: "执行定时提醒"
@@ -1278,13 +1278,66 @@ function editScan(initialCanvas, onSelect) {
   dialog.showModal();
 }
 
+// 网页内摄像头：直接取流拍照，绕开系统相机取景框的网格/参考线/水印。
+function openCamera() {
+  return new Promise(resolve => {
+    const dialog = make("dialog", { className: "scan-overlay-card camera-dialog", "aria-label": "拍照" });
+    const status = make("p", { className: "small", role: "status", text: "正在打开相机…" });
+    const content = make("div", { className: "scan-content" });
+    const actions = make("div", { className: "upload-actions" });
+    const video = make("video", { autoplay: "", playsinline: "", muted: "", className: "camera-view" });
+    video.muted = true;
+    dialog.append(make("div", { className: "scan-heading" }, make("h2", { text: "拍照" }), status), content, actions);
+    let stream = null, settled = false;
+    const finish = value => { if (settled) return; settled = true; dialog.close(); resolve(value); };
+    dialog.addEventListener("close", () => {
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      dialog.remove();
+      if (!settled) { settled = true; resolve(null); }
+    }, { once: true });
+    const cancel = button("取消", () => finish(null), "secondary");
+    const shoot = button("拍摄", () => {
+      if (!stream || !video.videoWidth) { status.textContent = "相机尚未就绪，请稍候再拍。"; return; }
+      shoot.disabled = true;
+      status.textContent = "正在生成照片…";
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
+      canvas.toBlob(blob => finish(blob ? new File([blob], "拍照_" + stamp + ".jpg", { type: "image/jpeg" }) : null), "image/jpeg", 0.95);
+    });
+    actions.replaceChildren(cancel, shoot);
+    document.body.append(dialog);
+    dialog.showModal();
+    (async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error("unsupported");
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 2200 }, height: { ideal: 2200 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        content.replaceChildren(video);
+        status.textContent = "对准材料，点击「拍摄」。";
+      } catch (error) {
+        status.textContent = "无法打开相机（未授权、无摄像头或浏览器不支持）。请改用「扫描相册图片」。";
+        actions.replaceChildren(button("关闭", () => finish(null)));
+      }
+    })();
+  });
+}
 function checkPage() {
   const shell = make("div", { className: "view view-check" }, pageHead("STUDENT / SUBMISSION", "材料提交", "上传 Word、PDF 或图片，提交后可在材料记录中查看。"), skeleton());
   (async () => { try {
     const data = await api("/api/materials");
     const materialChoices = data.materials.map(x => [x.id, x.name]);
-    const scanInput = make("input", { type: "file", accept: "image/*", capture: "environment", className: "hidden-input", "aria-label": "拍照扫描" });
-    const scanButton = button("拍照扫描", () => scanInput.click(), "secondary");
+    const scanButton = button("拍照扫描", async () => {
+      recordActivity("scan_camera");
+      const file = await openCamera();
+      if (file) scanFromFile(file);
+    }, "secondary");
     const gallery = make("input", { type: "file", accept: "image/*", className: "hidden-input", tabindex: "-1", "aria-label": "扫描照片" });
     const fileStatus = make("p", { className: "small", role: "status" });
     let scannedFile = null, uploadKey = null;
@@ -1298,7 +1351,7 @@ function checkPage() {
         make("span", { className: "small", text: "点击选择 · 每份最大 10 MB" }),
         make("input", { name: "file", type: "file", accept: materialAccept, "aria-label": "材料文件" })),
       fileStatus, progress, make("div", { className: "upload-actions" }, scanButton, button("扫描相册图片", () => gallery.click(), "secondary"), submit));
-    form.append(scanInput, gallery);
+    form.append(gallery);
     const input = form.elements.file;
     function resetUpload() {
       uploadKey = null;
@@ -1311,11 +1364,7 @@ function checkPage() {
       resetUpload();
       fileStatus.textContent = input.files[0]?.name || "";
     });
-    async function chooseScan(event) {
-      const picker = event.currentTarget;
-      const file = picker.files[0];
-      picker.value = "";
-      if (!file) return;
+    async function scanFromFile(file) {
       const release = busy(form);
       try {
         const canvas = await decodeImage(file);
@@ -1329,8 +1378,11 @@ function checkPage() {
       } catch (error) { feedback(form, error.message); }
       finally { release(); }
     }
-    scanInput.addEventListener("change", chooseScan);
-    gallery.addEventListener("change", chooseScan);
+    gallery.addEventListener("change", event => {
+      const file = event.currentTarget.files[0];
+      event.currentTarget.value = "";
+      if (file) scanFromFile(file);
+    });
     const outputBody = make("div", { className: "check-subpanel" },
       make("div", { className: "empty-state" }, make("strong", { text: "等待检查" }), "选择文件后，质检结果将在这里显示。"));
     const submissionsBody = make("div", { className: "check-subpanel" },
