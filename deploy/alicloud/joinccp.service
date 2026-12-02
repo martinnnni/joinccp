@@ -35,6 +35,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 SystemCallArchitectures=native
 ReadWritePaths=/var/lib/joinccp
+InaccessiblePaths=/srv
 UMask=0077
 
 [Install]
