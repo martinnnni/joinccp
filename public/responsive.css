@@ -102,7 +102,7 @@ input, select, textarea, button { max-width: 100%; }
   .main { min-height: 0; padding-block: 30px calc(88px + env(safe-area-inset-bottom)); }
   body[data-surface="entry"] .main { padding: 0 !important; }
 
-  /* 手机保留大幅校园背景，文字上移并居中，阶段轨道仍放在底部。 */
+  /* 手机保留大幅校园背景，文字垂直居中、左对齐，阶段轨道仍放在底部。 */
   .auth-layout { display: block !important; width: 100%; min-height: 0; }
   .auth-story {
     min-height: min(61dvh, 540px) !important;
@@ -115,7 +115,7 @@ input, select, textarea, button { max-width: 100%; }
   .auth-story::before {
     background: linear-gradient(90deg, rgba(247,249,248,.96) 0%, rgba(247,249,248,.88) 54%, rgba(247,249,248,.58) 100%);
   }
-  .auth-story-copy { width: 100% !important; max-width: 34rem; margin: 0 auto; text-align: center; }
+  .auth-story-copy { width: 100% !important; max-width: 34rem; margin: auto 0; text-align: left; }
   .story-intro { margin-bottom: 14px; padding-bottom: 7px; font-size: 12px; letter-spacing: .06em; }
   .auth-story h1 {
     max-width: none;
@@ -125,7 +125,7 @@ input, select, textarea, button { max-width: 100%; }
     letter-spacing: -.045em;
     overflow-wrap: normal;
   }
-  .auth-story-copy p { max-width: 29ch; margin-inline: auto; margin-bottom: 0; font-size: 15px; line-height: 1.6; }
+  .auth-story-copy p { max-width: 29ch; margin-inline: 0; margin-bottom: 0; font-size: 15px; line-height: 1.6; }
 
   /* 五阶段在手机上变为可滑动轨道，文字不再被压到一行几个字。 */
   .stage-strip {
