@@ -215,6 +215,61 @@ function displayTime(value) {
   return Number.isNaN(+date) ? value : date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 }
 function formData(form) { return Object.fromEntries(new FormData(form)); }
+let activeMaterialMenu = null;
+function materialActionMenu(actions, name) {
+  const items = actions.filter(Boolean);
+  if (!items.length) return make("span", { className: "material-no-actions", text: "—", "aria-label": "暂无可用操作" });
+  const trigger = make("button", { type: "button", className: "material-action-trigger", text: "操作", "aria-label": "操作：" + name, "aria-expanded": "false" });
+  const popup = make("div", { className: "material-action-menu", hidden: "", "aria-label": name + "的操作" }, items);
+  popup.id = "material-actions-" + randomHex(6);
+  trigger.setAttribute("aria-controls", popup.id);
+  const wrapper = make("div", { className: "material-actions" }, trigger, popup);
+  const nativePopover = typeof popup.showPopover === "function";
+  if (nativePopover) popup.setAttribute("popover", "auto");
+  const close = (restoreFocus = false) => {
+    if (nativePopover && popup.matches(":popover-open")) popup.hidePopover();
+    popup.hidden = true; trigger.setAttribute("aria-expanded", "false");
+    if (activeMaterialMenu?.wrapper === wrapper) activeMaterialMenu = null;
+    if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true });
+  };
+  const reposition = () => {
+    if (!trigger.isConnected) { close(); return; }
+    const bounds = trigger.getBoundingClientRect();
+    const size = popup.getBoundingClientRect();
+    popup.style.left = Math.max(12, Math.min(bounds.right - size.width, innerWidth - size.width - 12)) + "px";
+    popup.style.top = (bounds.bottom + size.height + 6 <= innerHeight - 12 ? bounds.bottom + 6 : Math.max(12, bounds.top - size.height - 6)) + "px";
+  };
+  trigger.onclick = () => {
+    if (!popup.hidden) { close(); return; }
+    activeMaterialMenu?.close();
+    popup.hidden = false;
+    if (nativePopover) popup.showPopover();
+    reposition();
+    trigger.setAttribute("aria-expanded", "true");
+    activeMaterialMenu = { wrapper, popup, close, reposition };
+  };
+  trigger.onkeydown = event => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault(); if (popup.hidden) trigger.click(); items[0].focus();
+    }
+  };
+  popup.addEventListener("click", event => { if (event.target.closest("a, button")) close(); });
+  popup.addEventListener("toggle", event => { if (event.newState === "closed") close(); });
+  return wrapper;
+}
+document.addEventListener("pointerdown", event => {
+  if (activeMaterialMenu && !activeMaterialMenu.wrapper.contains(event.target)) activeMaterialMenu.close();
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && activeMaterialMenu) { event.preventDefault(); activeMaterialMenu.close(true); }
+});
+window.addEventListener("resize", () => activeMaterialMenu?.close());
+window.addEventListener("scroll", event => {
+  if (activeMaterialMenu && !activeMaterialMenu.popup.contains(event.target)) activeMaterialMenu.reposition();
+}, true);
+function submissionTime(label, value) {
+  return value ? make("div", { className: "submission-meta" }, make("span", { text: label }), make("time", { datetime: value, text: displayTime(value) })) : null;
+}
 function randomHex(size) {
   return Array.from(crypto.getRandomValues(new Uint8Array(size)), n => n.toString(16).padStart(2, "0")).join("");
 }
@@ -549,24 +604,24 @@ function profilePage() {
       metric("当前节点", data.node?.name || "未设置", data.node?.duration_rule || "按计划推进"),
       metric("材料完成", done + " / " + total, "本阶段材料已通过 " + completion + "%"));
     const table = make("table", { className: "data" },
-      make("thead", {}, make("tr", {}, ["材料名称", "类别", "填写方式", "状态"].map(x => make("th", { text: x })))),
+      make("thead", {}, make("tr", {}, ["材料名称", "类别", "填写方式", "状态", "操作"].map(x => make("th", { text: x })))),
       make("tbody", {}, data.materials.map(item => make("tr", {},
         make("td", { text: item.name }),
         make("td", { text: ({ A: "档案材料", B: "流程表", C: "会议记录" })[item.category] || item.category }),
         make("td", { text: ({ red: "个人填写", blue: "组织审批", black: "支部填写" })[item.fill_method] || item.fill_method }),
         make("td", { className: "status-cell" },
-          make("div", { className: "status-head" }, make("span", { className: "badge " + (materialState(item) === "已通过" ? "done" : "missing"), text: materialState(item) })),
-          item.checked_at ? make("div", { className: "small", text: "已提交 · " + displayTime(item.checked_at) }) : null,
-          item.reviewed_at ? make("div", { className: "small", text: "已审阅 · " + displayTime(item.reviewed_at) }) : null,
-          item.review_note ? make("div", { className: "small", text: "审阅说明：" + item.review_note }) : null,
-          make("div", { className: "status-actions" },
-            materialState(item) === "退回修改" ? make("a", { href: "#check", className: "btn secondary", text: "重新提交" }) : null,
-            item.review_status === "待审阅" && !item.viewed_at && item.check_id ? make("button", { type: "button", className: "btn secondary", text: "撤销重发", onclick: async event => {
+          make("div", { className: "status-head" }, make("span", { className: "badge submission-status " + (materialState(item) === "已通过" ? "done" : "missing"), text: materialState(item) })),
+          submissionTime("已提交", item.checked_at),
+          submissionTime("已审阅", item.reviewed_at),
+          item.review_note ? make("p", { className: "submission-review-note", text: "审阅说明：" + item.review_note }) : null),
+        make("td", { className: "material-actions-cell" }, materialActionMenu([
+            item.checked_at && item.check_id ? make("a", { className: "material-action-item", href: "/api/checks/" + item.check_id + "/file", text: "下载文件" }) : null,
+            materialState(item) === "退回修改" ? make("a", { href: "#check", className: "material-action-item", text: "重新提交" }) : null,
+            item.review_status === "待审阅" && !item.viewed_at && item.check_id ? make("button", { type: "button", className: "material-action-item", text: "撤销重发", onclick: async event => {
               const btn = event.currentTarget; btn.disabled = true; btn.textContent = "撤销中…";
               try { await post("/api/checks/" + item.check_id + "/withdraw", {}); render(); }
               catch (error) { btn.disabled = false; btn.textContent = "撤销重发"; alert(error.message); }
-            } }) : null,
-            item.checked_at && item.check_id ? make("a", { className: "text-link small", href: "/api/checks/" + item.check_id + "/file", text: "下载" }) : null))))));
+            } }) : null], item.name))))));
     const materials = panel(make("div", { className: "panel-head" },
       make("h2", { text: "本阶段材料" }), make("span", { className: "small", text: "共 " + total + " 项" })),
       total ? tableWrap(table) : make("div", { className: "empty-state" }, make("strong", { text: "暂无材料" }), "此阶段尚未配置材料清单。"));
@@ -1412,14 +1467,15 @@ function checkPage() {
     const submissionRow = item => make("tr", {},
       make("td", { text: item.material_name }),
       make("td", {}, make("a", { className: "text-link small", href: "/api/checks/" + item.id + "/file", text: item.filename })),
-      make("td", { text: displayTime(item.checked_at) }),
-      make("td", {}, make("span", { className: "badge " + (item.review_status === "已通过" ? "done" : "missing"), text: checkStatus(item) })),
-      make("td", {},
-        item.review_status === "待审阅" && !item.viewed_at ? make("button", { type: "button", className: "text-link small", text: "撤销重发", onclick: async event => {
+      make("td", { className: "submission-time-cell" }, make("time", { datetime: item.checked_at, text: displayTime(item.checked_at) })),
+      make("td", {}, make("span", { className: "badge submission-status " + (item.review_status === "已通过" ? "done" : "missing"), text: checkStatus(item) })),
+      make("td", { className: "material-actions-cell" }, materialActionMenu([
+        make("a", { className: "material-action-item", href: "/api/checks/" + item.id + "/file", text: "下载文件" }),
+        item.review_status === "待审阅" && !item.viewed_at ? make("button", { type: "button", className: "material-action-item", text: "撤销重发", onclick: async event => {
           const btn = event.currentTarget; btn.disabled = true; btn.textContent = "撤销中…";
           try { await post("/api/checks/" + item.id + "/withdraw", {}); await renderSubmitted(); }
           catch (error) { btn.disabled = false; btn.textContent = "撤销重发"; alert(error.message); }
-        } }) : null));
+        } }) : null], item.material_name)));
     const renderSubmitted = async () => {
       try {
         const checks = (await api("/api/checks")).checks || [];
