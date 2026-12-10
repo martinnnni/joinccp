@@ -31,13 +31,16 @@ test("一个 Cookie 前十次成功，第十一次被阻止；不按天清零", 
   for (let i = 0; i < GUEST_QUESTION_LIMIT; i++) assert.equal((await withGuestQuota(request(), env, success)).status, 200);
   env.database.prepare("UPDATE guest_usage SET day='2000-01-01'").run();
   const result = await withGuestQuota(request(), env, () => { throw Error("不得调用模型"); });
-  assert.equal(result.status, 429);
-  assert.deepEqual(await result.json(), { ok: false, error: "错误代码 M-110", code: "M-110", limitExceeded: true });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { ok: true, answer: "未登录仅限十次对话，请登录后继续使用。", sources: [], route: "guest_limit", limitExceeded: true });
+  assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,10);
 });
 test("并发请求原子占用额度，不会突破十次", async t => {
   const env = fixture(t);
   const results = await Promise.all(Array.from({ length: 30 }, () => withGuestQuota(request(), env, success)));
-  assert.equal(results.filter(x => x.ok).length, 10);
+  const replies = await Promise.all(results.map(response => response.json()));
+  assert.equal(replies.filter(x => !x.limitExceeded).length, 10);
+  assert.equal(replies.filter(x => x.route === "guest_limit").length, 20);
   assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count, 10);
 });
 test("同 IP 的不同 Cookie 额度独立，缺失 Cookie 先建立标识而不调用模型", async t => {
@@ -56,7 +59,7 @@ test("模型失败和非法问题不扣成功次数", async t => {
   assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
   const invalid = await worker.fetch(request(undefined,device,""),env);
   assert.equal(invalid.status,400);
-  assert.equal((await invalid.json()).error,"错误代码 M-107");
+  assert.equal((await invalid.json()).error,"错误代码 M-107。请将错误代码报告给辅导员和支持团队");
   assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
 });
 test("真实访客路由可问公开时间，但不能调用学生/办公任务或读个人档案", async t => {
@@ -69,7 +72,7 @@ test("真实访客路由可问公开时间，但不能调用学生/办公任务�
   for (const path of ["/api/agent/plan","/api/office/plan","/api/mentor/review"]) {
     const denied = await worker.fetch(request(path),env);
     assert.equal(denied.status,401);
-    assert.deepEqual(await denied.json(),{ok:false,error:"错误代码 M-109",code:"M-109"});
+    assert.deepEqual(await denied.json(),{ok:false,error:"错误代码 M-109。请将错误代码报告给辅导员和支持团队",code:"M-109"});
   }
 });
 test("AI 故障经过 HTTP 边界只返回代码，且不扣访客额度", async t => {
@@ -78,11 +81,12 @@ test("AI 故障经过 HTTP 边界只返回代码，且不扣访客额度", async
   globalThis.fetch=async()=>Response.json({error:{message:"Insufficient Balance private diagnostic"}},{status:402});
   t.after(()=>{globalThis.fetch=previous;});
   const response=await worker.fetch(request(undefined,device,"入党申请书怎么写？"),env);
-  assert.deepEqual(await response.json(),{ok:false,error:"错误代码 M-102",code:"M-102"});
+  assert.deepEqual(await response.json(),{ok:false,error:"错误代码 M-102。请将错误代码报告给辅导员和支持团队",code:"M-102"});
   assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
 });
 test("两类助手及未知异常共用代码格式，不拼接异常详情", () => {
-  assert.equal(mentorErrorText({code:"M-102",message:"余额不足 secret"}),"错误代码 M-102");
-  assert.equal(mentorErrorText(new Error("upstream private error")),"错误代码 M-105");
-  assert.deepEqual(mentorErrorPayload({status:403,message:"仅限管理员"}),{ok:false,error:"错误代码 M-108",code:"M-108"});
+  assert.equal(mentorErrorText({code:"M-102",message:"余额不足 secret"}),"错误代码 M-102。请将错误代码报告给辅导员和支持团队");
+  assert.equal(mentorErrorText(new Error("upstream private error")),"错误代码 M-105。请将错误代码报告给辅导员和支持团队");
+  assert.deepEqual(mentorErrorPayload({status:403,message:"仅限管理员"}),{ok:false,error:"错误代码 M-108。请将错误代码报告给辅导员和支持团队",code:"M-108"});
+  assert.equal(mentorErrorText("M-110"),"未登录仅限十次对话，请登录后继续使用。");
 });

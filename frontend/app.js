@@ -966,7 +966,7 @@ function mentorPage() {
         }
         if (!alive()) return;
         loading.remove();
-        if (status.enabled || file) {
+        if (status.enabled || file || result.limitExceeded) {
           mentorHistory.push({ role: "user", content: displayQuestion }, { role: "assistant", content: result.answer || "", route: result.route, sources: result.sources || [] });
           const row = appendMessage({ role: "assistant", content: "", sources: result.sources });
           const msg = row.querySelector(".mentor-message");

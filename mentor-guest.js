@@ -1,4 +1,4 @@
-import { mentorErrorPayload } from "./mentor-errors.js";
+import { guestLimitMessage, mentorErrorPayload } from "./mentor-errors.js";
 
 export const GUEST_QUESTION_LIMIT = 10;
 export const guestDevice = request => /(?:^|;\s*)device=([a-f0-9]{32})(?:;|$)/.exec(request.headers.get("cookie") || "")?.[1] || "";
@@ -19,7 +19,9 @@ export async function withGuestQuota(request, env, answer) {
   // cannot all read the same old count and exceed ten successful replies.
   const reserved = await env.DB.prepare("INSERT INTO guest_usage(device_key,day,count) VALUES(?,'lifetime',1) ON CONFLICT(device_key) DO UPDATE SET count=guest_usage.count+1 WHERE guest_usage.count<? RETURNING count")
     .bind(key, GUEST_QUESTION_LIMIT).first();
-  if (!reserved) return failure("M-110", 429, { limitExceeded: true });
+  if (!reserved) return new Response(JSON.stringify({ ok: true, answer: guestLimitMessage, sources: [], route: "guest_limit", limitExceeded: true }), {
+    status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  });
   let succeeded = false;
   try {
     const response = await answer();
