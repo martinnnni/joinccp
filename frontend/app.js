@@ -246,6 +246,13 @@ function nav() {
     scroll.append(link);
   }
   navigation.append(scroll);
+  // 手机上导航横向滑动：把当前页签滚到可视区中央，避免“当前页”藏在屏幕外。
+  const current = scroll.querySelector("a.active");
+  if (current) requestAnimationFrame(() => {
+    if (scroll.scrollWidth <= scroll.clientWidth) return;
+    const offset = current.getBoundingClientRect().left - scroll.getBoundingClientRect().left;
+    scroll.scrollLeft += offset - (scroll.clientWidth - current.offsetWidth) / 2;
+  });
   if (me) {
     const logout = async () => { await post("/api/logout", {}); me = null; resetMentorPanel(); navigate("login"); };
     const profileMenu = make("details", { className: "nav-profile" },

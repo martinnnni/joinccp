@@ -53,6 +53,7 @@ input, select, textarea, button { max-width: 100%; }
   .auth-form > .btn { grid-column: 1 / -1; width: 100%; }
   .view-profile, .view-check { grid-template-columns: minmax(0, 1fr); }
   .view-profile > *, .view-check > * { grid-column: 1 !important; }
+  .auth-layout .auth-card { padding: 28px var(--page-gutter) 124px !important; }
   .form-upload { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mentor-fab-girl { width: 60px; height: 64px; }
   .mentor-fab-label { min-height: 40px; padding: 8px 14px; font-size: 13px; }
@@ -94,6 +95,13 @@ input, select, textarea, button { max-width: 100%; }
     -webkit-overflow-scrolling: touch;
   }
   .nav-scroll::-webkit-scrollbar { display: none; }
+  /* 右缘渐隐提示还有更多入口；末尾留白保证最后一项滑到底时完全清晰。 */
+  .nav-scroll {
+    padding-right: 28px;
+    scroll-padding-inline: 28px;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  }
   .nav a, .nav .linklike, .nav-profile summary { flex: none; min-height: 42px; font-size: 14px; }
   .nav a.active::after { bottom: 0; }
   .nav-account { display: none; }
@@ -234,18 +242,20 @@ input, select, textarea, button { max-width: 100%; }
   .metric-grid .metric-note { max-width: 100%; }
   .inline-form, .bulk-tools, .form-actions, .upload-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .inline-form > *, .bulk-tools > *, .form-actions > *, .upload-actions > * { width: 100% !important; min-width: 0 !important; }
-  .btn, .secondary { min-height: 44px; }
+  .btn, .secondary { min-height: 44px; white-space: normal; text-align: center; line-height: 1.35; }
+  table.data .btn, table.data .secondary { width: auto; white-space: nowrap; }
   .form-grid > .btn, .check-form > .btn { width: 100%; justify-self: stretch; }
 
-  /* 表格保留列结构并横向滑动，不允许反向撑宽页面。 */
+  /* 表格保留列结构并在面板内横向滑动：不再用负边距外扩，
+     避免在卡片、折叠工具等嵌套容器里冲出边框；两侧阴影提示可滑动。 */
   .data-wrap {
-    width: calc(100% + 2 * var(--page-gutter));
-    max-width: none;
-    margin-inline: calc(-1 * var(--page-gutter));
-    padding-inline: var(--page-gutter);
+    width: 100%;
+    max-width: 100%;
+    margin-inline: 0;
+    padding-inline: 0;
     overflow-x: auto;
   }
-  table.data { width: max-content; min-width: 680px; }
+  table.data { width: max-content; min-width: 100%; }
   table.data th, table.data td { max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
   table.data th { white-space: nowrap; }
   .bulk-select { position: sticky; left: 0; z-index: 2; background: var(--surface); }
@@ -279,6 +289,12 @@ input, select, textarea, button { max-width: 100%; }
   .mentor-composer-box { width: 100%; }
 
   .footer-inner { display: grid; gap: 5px; padding-block: 18px calc(82px + env(safe-area-inset-bottom)); }
+
+  /* 管理体系树：手机上收窄逐级缩进，给姓名与状态留出宽度。 */
+  .hierarchy-grade > summary { padding: 14px 16px; }
+  .hierarchy-major > summary { padding: 12px 16px 12px 24px; }
+  .hierarchy-class > summary { padding: 12px 16px 12px 32px; }
+  .hierarchy-students { padding: 0 16px 14px 40px; }
 }
 
 /*
@@ -288,6 +304,7 @@ input, select, textarea, button { max-width: 100%; }
 @media (hover: none) and (pointer: coarse) and (max-width: 1180px) {
   .view-profile, .view-check { grid-template-columns: minmax(0, 1fr); }
   .view-profile > *, .view-check > * { grid-column: 1 !important; }
+  .auth-layout .auth-card { padding: 28px var(--page-gutter) 124px !important; }
   .form-upload { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel-head { flex-wrap: wrap; }
   .panel-head > .small { flex-basis: 100%; }
@@ -316,11 +333,35 @@ input, select, textarea, button { max-width: 100%; }
 /* 横屏手机：保持紧凑，但仍不回退到完整桌面工作区。 */
 @media (max-height: 560px) and (orientation: landscape) and (max-width: 1024px) {
   :root { --page-gutter: 20px; }
-  .auth-story { min-height: 430px; }
+  /* 横屏高度宝贵：顶栏随页面滚走，左右避开刘海安全区。 */
+  .site-header { position: relative; }
+  .container, .header-inner {
+    padding-inline: max(var(--page-gutter), env(safe-area-inset-left), env(safe-area-inset-right)) !important;
+  }
+  .auth-story { min-height: 0; padding-block: 24px 20px !important; gap: 18px; }
   .auth-story-copy { width: min(68%, 620px); }
   .auth-story h1 { font-size: clamp(38px, 7vw, 58px); }
   .stage-strip { max-width: 760px; }
-  .mentor-panel, .mentor-app, .mentor-main { height: 100dvh !important; }
+  /* 原先面板高 100dvh 但仍距底 84px，会顶出屏幕上缘；改为整屏铺满并在面板内自适应。 */
+  .mentor-panel {
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100dvh !important;
+    max-height: none !important;
+    border: 0;
+    border-radius: 0 !important;
+  }
+  .mentor-panel .mentor-app, .mentor-panel .mentor-main { height: 100% !important; }
+  .mentor-hero { display: none; }
+  .mentor-thread { padding-top: 56px !important; }
+  .mentor-fab { right: max(14px, env(safe-area-inset-right)); }
+}
+
+/* 矮窗口（分屏、小笔记本缩放）：收起导师头像区，把高度留给对话。 */
+@media (max-height: 620px) and (min-width: 768px) {
+  .mentor-panel { bottom: 76px; height: calc(100dvh - 96px); }
+  .mentor-panel .mentor-hero { display: none; }
+  .mentor-panel .mentor-thread { padding-top: 56px; }
 }
 
 @media (pointer: coarse) {
