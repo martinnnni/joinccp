@@ -1,64 +1,88 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mentorRoutes } from "../worker.js";
+import { DatabaseSync } from "node:sqlite";
+import worker from "../worker.js";
+import { withGuestQuota, GUEST_QUESTION_LIMIT } from "../mentor-guest.js";
+import { mentorErrorPayload, mentorErrorText } from "../mentor-errors.js";
 
-const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
-const ip = "1.2.3.4";
-const ipKey = "ip:" + createHash("sha256").update("ip:" + ip).digest("hex");
-const device = "aaaabbbbccccddddeeeeffff00001111";
-
-function guestRequest(question) {
-  return new Request("https://example.test/api/mentor/chat", {
-    method: "POST",
-    headers: { "content-type": "application/json", cookie: "device=" + device, "CF-Connecting-IP": ip },
-    body: JSON.stringify({ question })
-  });
+const device = "a".repeat(32);
+const key = "mentor-lifetime:" + device;
+function request(path = "/api/mentor/chat", cookie = device, question = "现在是什么时间？") {
+  return new Request("https://example.test" + path, { method: "POST", headers: {
+    origin: "https://example.test", "content-type": "application/json", "cf-connecting-ip": "1.2.3.4",
+    ...(cookie ? { cookie: "device=" + cookie } : {})
+  }, body: JSON.stringify({ question }) });
 }
+function fixture(t) {
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  database.exec("CREATE TABLE guest_usage(device_key TEXT PRIMARY KEY,day TEXT NOT NULL,count INTEGER NOT NULL DEFAULT 0); CREATE TABLE mentor_question_logs(user_id INTEGER,question TEXT,intent TEXT,top_similarity REAL,outcome TEXT)");
+  const DB = { prepare(sql) { const statement = database.prepare(sql); let args = []; return {
+    bind(...values) { args = values; return this; },
+    async first() { return statement.get(...args) ?? null; },
+    async run() { return { meta: { changes: Number(statement.run(...args).changes) } }; }
+  }; } };
+  return { DB, database };
+}
+const success = () => Promise.resolve(Response.json({ ok: true, answer: "公开回答" }));
 
-function guestDB(initialState = {}) {
-  const state = new Map(Object.entries(initialState));
-  const calls = { firsts: [], batches: [] };
-  function statement(sql) {
-    const stmt = {
-      _args: [],
-      bind(...args) { stmt._args = args; return stmt; },
-      async first() { calls.firsts.push({ sql, args: [...stmt._args] }); return state.get(stmt._args[0]) ?? null; },
-      async run() { return { meta: { changes: 1 } }; }
-    };
-    return stmt;
+test("一个 Cookie 前十次成功，第十一次被阻止；不按天清零", async t => {
+  const env = fixture(t);
+  for (let i = 0; i < GUEST_QUESTION_LIMIT; i++) assert.equal((await withGuestQuota(request(), env, success)).status, 200);
+  env.database.prepare("UPDATE guest_usage SET day='2000-01-01'").run();
+  const result = await withGuestQuota(request(), env, () => { throw Error("不得调用模型"); });
+  assert.equal(result.status, 429);
+  assert.deepEqual(await result.json(), { ok: false, error: "错误代码 M-110", code: "M-110", limitExceeded: true });
+});
+test("并发请求原子占用额度，不会突破十次", async t => {
+  const env = fixture(t);
+  const results = await Promise.all(Array.from({ length: 30 }, () => withGuestQuota(request(), env, success)));
+  assert.equal(results.filter(x => x.ok).length, 10);
+  assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count, 10);
+});
+test("同 IP 的不同 Cookie 额度独立，缺失 Cookie 先建立标识而不调用模型", async t => {
+  const env = fixture(t);
+  for (let i=0; i<10; i++) await withGuestQuota(request(),env,success);
+  assert.equal((await withGuestQuota(request(undefined,"b".repeat(32)),env,success)).status,200);
+  const handshake = await withGuestQuota(request(undefined,""),env,()=>{throw Error("不得调用模型");});
+  assert.equal((await handshake.json()).code,"M-111");
+  assert.match(handshake.headers.get("set-cookie"),/^device=[a-f0-9]{32}; HttpOnly; Secure;/);
+});
+test("模型失败和非法问题不扣成功次数", async t => {
+  const env = fixture(t);
+  await assert.rejects(withGuestQuota(request(),env,async()=>{throw Error("private diagnostic");}));
+  assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
+  await withGuestQuota(request(),env,async()=>Response.json({ok:false},{status:503}));
+  assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
+  const invalid = await worker.fetch(request(undefined,device,""),env);
+  assert.equal(invalid.status,400);
+  assert.equal((await invalid.json()).error,"错误代码 M-107");
+  assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
+});
+test("真实访客路由可问公开时间，但不能调用学生/办公任务或读个人档案", async t => {
+  const env = fixture(t);
+  const response = await worker.fetch(request(),env);
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).route,"current_time");
+  const personal = await worker.fetch(request(undefined,device,"我的培养阶段是什么？"),env);
+  assert.equal((await personal.json()).requiresLogin,true);
+  for (const path of ["/api/agent/plan","/api/office/plan","/api/mentor/review"]) {
+    const denied = await worker.fetch(request(path),env);
+    assert.equal(denied.status,401);
+    assert.deepEqual(await denied.json(),{ok:false,error:"错误代码 M-109",code:"M-109"});
   }
-  return {
-    calls,
-    DB: {
-      prepare(sql) { return statement(sql); },
-      async batch(stmts) { calls.batches.push(stmts.map(s => [...s._args])); return []; }
-    }
-  };
-}
-
-test("访客提问同时按设备与来源 IP 记录额度", async () => {
-  const db = guestDB();
-  const env = { DEEPSEEK_API_KEY: "test-key", DB: db.DB };
-  const res = await mentorRoutes(guestRequest("who am i"), env, "/api/mentor/chat", null);
-  assert.equal(res.status, 200);
-  assert.equal(db.calls.batches.length, 1);
-  assert.equal(db.calls.batches[0].length, 2); // 设备 + IP 两条记录
 });
-
-test("清除 Cookie 换新设备标识后仍受来源 IP 封顶限制", async () => {
-  const db = guestDB({ [ipKey]: { count: 60, day: today } });
-  const env = { DEEPSEEK_API_KEY: "test-key", DB: db.DB };
-  const res = await mentorRoutes(guestRequest("who am i"), env, "/api/mentor/chat", null);
-  assert.equal(res.status, 429);
-  assert.equal(db.calls.batches.length, 0); // 未放行，不累计
-  assert.equal((await res.json()).limitExceeded, true);
+test("AI 故障经过 HTTP 边界只返回代码，且不扣访客额度", async t => {
+  const env = {...fixture(t),DEEPSEEK_API_KEY:"test-key"};
+  const previous=globalThis.fetch;
+  globalThis.fetch=async()=>Response.json({error:{message:"Insufficient Balance private diagnostic"}},{status:402});
+  t.after(()=>{globalThis.fetch=previous;});
+  const response=await worker.fetch(request(undefined,device,"入党申请书怎么写？"),env);
+  assert.deepEqual(await response.json(),{ok:false,error:"错误代码 M-102",code:"M-102"});
+  assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count,0);
 });
-
-test("设备自身达到单日上限时同样拒绝", async () => {
-  const db = guestDB({ [device]: { count: 20, day: today } });
-  const env = { DEEPSEEK_API_KEY: "test-key", DB: db.DB };
-  const res = await mentorRoutes(guestRequest("who am i"), env, "/api/mentor/chat", null);
-  assert.equal(res.status, 429);
-  assert.equal(db.calls.batches.length, 0);
+test("两类助手及未知异常共用代码格式，不拼接异常详情", () => {
+  assert.equal(mentorErrorText({code:"M-102",message:"余额不足 secret"}),"错误代码 M-102");
+  assert.equal(mentorErrorText(new Error("upstream private error")),"错误代码 M-105");
+  assert.deepEqual(mentorErrorPayload({status:403,message:"仅限管理员"}),{ok:false,error:"错误代码 M-108",code:"M-108"});
 });

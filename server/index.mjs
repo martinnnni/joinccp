@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import worker from "../worker.js";
+import { isAssistantPath, mentorErrorPayload } from "../mentor-errors.js";
 import { createRuntime } from "./runtime.mjs";
 import { FixedWindowLimiter, allowedHosts, requestClass, trustedClientIp, validHost } from "./security.mjs";
 
@@ -41,6 +42,7 @@ async function respond(nodeResponse, response, headOnly = false) {
 }
 
 const server = createServer(async (incoming, outgoing) => {
+  const assistantRequest = isAssistantPath(String(incoming.url || "").split("?")[0]);
   try {
     if (!validHost(incoming.headers.host, hosts)) {
       outgoing.writeHead(421, { "content-type": "application/json; charset=utf-8", connection: "close" });
@@ -49,7 +51,7 @@ const server = createServer(async (incoming, outgoing) => {
     const declaredLength = Number(incoming.headers["content-length"] || 0);
     if (!Number.isFinite(declaredLength) || declaredLength < 0 || declaredLength > maximumBodyBytes) {
       outgoing.writeHead(413, { "content-type": "application/json; charset=utf-8", connection: "close" });
-      return outgoing.end(JSON.stringify({ ok: false, error: "请求内容过大" }));
+      return outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 413) : { ok: false, error: "请求内容过大" }));
     }
     const headers = new Headers();
     for (const [name, value] of Object.entries(incoming.headers)) {
@@ -69,7 +71,7 @@ const server = createServer(async (incoming, outgoing) => {
         "cache-control": "no-store",
         "retry-after": String(allowance.retryAfter)
       });
-      return outgoing.end(JSON.stringify({ ok: false, error: "请求过于频繁，请稍后再试" }));
+      return outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 429) : { ok: false, error: "请求过于频繁，请稍后再试" }));
     }
     const request = new Request(requestUrl(incoming), {
       method,
@@ -85,7 +87,7 @@ const server = createServer(async (incoming, outgoing) => {
   } catch (error) {
     console.error("request failed", error);
     if (!outgoing.headersSent) outgoing.writeHead(500, { "content-type": "application/json; charset=utf-8" });
-    outgoing.end(JSON.stringify({ ok: false, error: "服务器暂不可用" }));
+    outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 500) : { ok: false, error: "服务器暂不可用" }));
   }
 });
 

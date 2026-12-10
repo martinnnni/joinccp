@@ -2,6 +2,8 @@ import { matchesUploadType, maxBatchBytes, maxFileBytes, uploadType } from "./up
 import { watermarkIdentity, watermarkUserId } from "./watermark.js";
 import { retrieve, publicSources, modelMessages, advisoryMessages, reviewStandards, knowledgeCount } from "./rag.js";
 import { mentorConfig } from "./mentor-config.js";
+import { isAssistantPath, mentorErrorPayload } from "./mentor-errors.js";
+import { guestDevice, guestCookie, withGuestQuota } from "./mentor-guest.js";
 import { classifyIntent, decideMentorRoute, chitchatMessages, isIdentityQuestion } from "./mentor-routing.js";
 import { isPersonalQuestion, isSiteHelpQuestion, personalMatches, isSelfIdentityQuestion, isChineseQuestion, isPartyDomainQuestion } from "./mentor-personal.js";
 import { identifyMessages, parseIdentification, reviewMessages, parseReview, formatReview } from "./mentor-review.js";
@@ -71,10 +73,7 @@ function selectedIds(value, limit = 20) {
 function validName(value) { return /^[a-zA-Z0-9_.-]{3,40}$/.test(value); }
 function validHex(value, length) { return new RegExp("^[a-f0-9]{" + length + "}$").test(value); }
 function sessionCookie(request) { return /(?:^|; )session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get("cookie") || "")?.[1] || ""; }
-const GUEST_DAILY_LIMIT = 20;
-const GUEST_IP_DAILY_LIMIT = 60;
-const beijingDay = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
-function deviceCookie(request) { return /(?:^|; )device=([a-f0-9]{32})(?:;|$)/.exec(request.headers.get("cookie") || "")?.[1] || ""; }
+const deviceCookie = guestDevice;
 async function currentUser(request, env) {
   const token = sessionCookie(request);
   if (!token) return null;
@@ -132,7 +131,7 @@ async function authRoutes(request, env, path, audit) {
     const grades = await env.DB.prepare("SELECT id,college_id,name FROM grades ORDER BY id").all();
     const majors = await env.DB.prepare("SELECT id,college_id,grade_id,name FROM majors ORDER BY id").all();
     const classes = await env.DB.prepare("SELECT id,major_id,name,monitor_user_id FROM classes ORDER BY id").all();
-    const headers = deviceCookie(request) ? {} : { "set-cookie": "device=" + randomHex(16) + "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=31536000" };
+    const headers = deviceCookie(request) ? {} : { "set-cookie": guestCookie(randomHex(16)) };
     return json({ ok: true, initialized: count.n > 0, colleges: colleges.results, grades: grades.results, majors: majors.results, classes: classes.results, aiEnabled: !!env.DEEPSEEK_API_KEY }, 200, headers);
   }
   if (path === "/api/auth/challenge" && request.method === "GET") {
@@ -310,7 +309,8 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
   enforceAgentPolicy(user, "mentor.public", audit);
   const enabled = !!env.DEEPSEEK_API_KEY;
   if (path === "/api/mentor" && request.method === "GET") {
-    return json({ ok: true, enabled, knowledgeCount, message: enabled ? "成长导师已启用" : "知识库检索已就绪，AI 回答等待配置 API Key" });
+    return json({ ok: true, enabled, knowledgeCount, message: enabled ? "成长导师已启用" : "知识库检索已就绪，AI 回答等待配置 API Key" }, 200,
+      deviceCookie(request) ? {} : { "set-cookie": guestCookie(randomHex(16)) });
   }
   if (path === "/api/mentor/review" && request.method === "POST") {
     assert(user, "请先登录", 401);
@@ -338,26 +338,6 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
   if ((path === "/api/mentor/retrieve" || path === "/api/mentor/chat") && request.method === "POST") {
     const data = await bodyJson(request), question = clean(data.question, 500);
     assert(question.length >= 2, "请输入至少两个字的问题");
-    if (!user) {
-      const ip = clean(request.headers.get("CF-Connecting-IP") || "local", 80);
-      let device = deviceCookie(request);
-      if (!device) device = await sha256("ip:" + ip);
-      // 设备 Cookie 可被用户清除后重新获得，因此额外按来源 IP 封顶，
-      // 避免清 Cookie 即重置额度、持续消耗 DeepSeek 额度。
-      const ipKey = "ip:" + await sha256("ip:" + ip);
-      const today = beijingDay();
-      const [deviceRow, ipRow] = await Promise.all([
-        env.DB.prepare("SELECT count, day FROM guest_usage WHERE device_key=?").bind(device).first(),
-        env.DB.prepare("SELECT count, day FROM guest_usage WHERE device_key=?").bind(ipKey).first()
-      ]);
-      const deviceUsed = deviceRow && deviceRow.day === today ? deviceRow.count : 0;
-      const ipUsed = ipRow && ipRow.day === today ? ipRow.count : 0;
-      if (deviceUsed >= GUEST_DAILY_LIMIT || ipUsed >= GUEST_IP_DAILY_LIMIT) return json({ ok: false, error: "您已超出限额，请登录后继续使用", limitExceeded: true }, 429);
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO guest_usage(device_key,day,count) VALUES(?,?,1) ON CONFLICT(device_key) DO UPDATE SET day=excluded.day, count=CASE WHEN guest_usage.day=excluded.day THEN guest_usage.count+1 ELSE 1 END").bind(device, today),
-        env.DB.prepare("INSERT INTO guest_usage(device_key,day,count) VALUES(?,?,1) ON CONFLICT(device_key) DO UPDATE SET day=excluded.day, count=CASE WHEN guest_usage.day=excluded.day THEN guest_usage.count+1 ELSE 1 END").bind(ipKey, today)
-      ]);
-    }
     const history = Array.isArray(data.history) ? data.history.slice(-6) : [];
     const previousQuestion = history.filter(item => item?.role === "user").at(-1)?.content || "";
     if (protectedMentorIntent(question)) {
@@ -442,9 +422,8 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
         await logMentorQuestion(env, user, question, decision);
         throw error;
       }
-      answer = config.serviceFailureReply;
-      decision.outcome = "refused";
-      decision.sources = [];
+      console.error("mentor answer failed", error);
+      throw mentorFailure("M-105");
     }
     await logMentorQuestion(env, user, question, decision);
     return json({ ok: true, answer, sources: decision.sources, route: decision.route, intent: decision.intent });
@@ -1920,7 +1899,7 @@ async function handleRequest(request, env, audit) {
     if (!path.startsWith("/api/")) return secured(await env.ASSETS.fetch(request));
     if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
       const origin = request.headers.get("origin");
-      if (!origin || origin !== new URL(request.url).origin) return secured(json({ ok: false, error: "请求来源无效" }, 403));
+      if (!origin || origin !== new URL(request.url).origin) return secured(json(isAssistantPath(path) ? mentorErrorPayload(null, 403) : { ok: false, error: "请求来源无效" }, 403));
     }
     try {
       const user = await currentUser(request, env);
@@ -1931,6 +1910,9 @@ async function handleRequest(request, env, audit) {
       if (!guestMentor) assert(user, "请先登录", 401);
       if (path === "/api/change-password" && request.method === "POST") return secured(await changePassword(request, env, user));
       if (user?.must_change_password && path !== "/api/me") throw new HttpError(403, "首次登录请先修改初始密码");
+      if (guestMentor && request.method === "POST" && ["/api/mentor/chat", "/api/mentor/retrieve"].includes(path)) {
+        return secured(await withGuestQuota(request, env, () => mentorRoutes(request, env, path, null, audit)));
+      }
       if (path === "/api/activity" && request.method === "POST") {
         const event = (await bodyJson(request)).event;
         assert(["view_profile", "view_check", "view_checks", "view_forms", "view_notifications", "view_admin", "view_operations", "view_recycle", "view_password", "open_mentor", "scan_crop", "scan_rotate", "scan_mode", "scan_use", "scan_ocr", "roster_edit", "roster_remove", "preview_submission", "dialog_confirm", "dialog_cancel", "download_official_form"].includes(event), "操作无效");
@@ -1945,8 +1927,12 @@ async function handleRequest(request, env, audit) {
         || await checkRoutes(request, env, path, user, audit)
         || await formRoutes(request, env, path, user)
         || await adminRoutes(request, env, path, user, audit);
-      return secured(response || json({ ok: false, error: "接口不存在" }, 404));
+      return secured(response || json(isAssistantPath(path) ? mentorErrorPayload(null, 404) : { ok: false, error: "接口不存在" }, 404));
     } catch (error) {
+      if (isAssistantPath(path)) {
+        console.error("assistant request failed", error);
+        return secured(json(mentorErrorPayload(error), error instanceof HttpError ? error.status : 500));
+      }
       if (error instanceof HttpError) return secured(json({ ok: false, error: error.message, ...(error.code ? { code: error.code } : {}) }, error.status));
       console.error("request error", error);
       return secured(json({ ok: false, error: "服务器暂不可用" }, 500));

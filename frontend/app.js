@@ -9,6 +9,7 @@ import { jpegToPdf } from "./pdf-write.js";
 import { expandZip } from "./zip.js";
 import { updateWatermark, watermarkInspector } from "./watermark.js";
 import { counselorWorkspace } from "./counselor.js";
+import { mentorErrorText } from "../mentor-errors.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -33,7 +34,6 @@ const make = (tag, props = {}, ...children) => {
 };
 const mentorTitle = () => (me && (me.role === "counselor" || me.role === "admin")) ? "办公助理" : "成长导师";
 const agentRouteLabel = route => ({ profile: "我的档案", forms: "资料下载", check: "材料提交", notifications: "通知中心" })[route] || route;
-const mentorErrorText = (code, message) => "错误代码 " + code + "：" + message + "。请将错误代码报告给你的导员和支持部门。";
 const renderMarkdown = src => {
   const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const inline = s => {
@@ -142,6 +142,7 @@ async function api(path, options = {}) {
   if (!response.ok || !data.ok) {
     const error = new Error(data.error || "请求失败");
     if (data.code) error.code = data.code;
+    error.status = response.status;
     throw error;
   }
   return data;
@@ -196,7 +197,12 @@ function uploadWithProgress(path, body, status) {
       let result;
       try { result = JSON.parse(request.responseText); } catch {}
       if (request.status >= 200 && request.status < 300 && result?.ok) resolve(result);
-      else reject(new Error(result?.error || "保存失败，请重试"));
+      else {
+        const error = new Error(result?.error || "保存失败，请重试");
+        error.code = result?.code;
+        error.status = request.status;
+        reject(error);
+      }
     };
     request.onerror = request.ontimeout = request.onabort = () => reject(new Error("连接中断，请重试"));
     status.textContent = "正在上传…";
@@ -635,11 +641,11 @@ function rosterEditor(initial, alive, onDone) {
         try {
           const outcome = await post("/api/office/execute", { planId: preview.plan.id, jitToken: preview.plan.jitToken });
           if (draft.isConnected && alive()) { rosterForm.remove(); onDone(outcome.message); }
-        } catch (error) { confirm.disabled = false; feedback(rosterForm, error.message + "。可重新校验后再试。"); }
+        } catch (error) { confirm.disabled = false; feedback(rosterForm, mentorErrorText(error)); }
         finally { controls.forEach(control => { control.disabled = false; }); }
       });
       result.append(p(preview.plan.preview), confirm);
-    } catch (error) { feedback(rosterForm, error.message); }
+    } catch (error) { feedback(rosterForm, mentorErrorText(error)); }
     finally { release(); }
   });
   rosterForm.append(classSelect, list, make("button", { type: "submit", className: "secondary", text: "校验名单" }), result);
@@ -697,13 +703,13 @@ function mentorPage() {
     const acceptStaffFiles = (incoming, zipNote) => {
       if (!incoming.length) { clearFile(); appendMessage({ role: "assistant", content: "没有可用的文件。支持 Word、PDF、图片及 Excel、CSV、TXT，也可直接上传包含这些文件的 ZIP 压缩包。" }); return; }
       if (incoming.length > 30 || incoming.some(item => (!uploadType(item.name, true) && !/\.(csv|txt)$/i.test(item.name)) || item.size < 1 || item.size > maxFileBytes)) {
-        clearFile(); appendMessage({ role: "assistant", content: "每次最多 30 份文件，每份最大 10 MB。支持 Word、PDF、图片及 Excel、CSV、TXT 名单，或包含这些文件的 ZIP 压缩包。" }); return;
+        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
       }
       if (incoming.reduce((total, item) => total + item.size, 0) > maxBatchBytes) {
-        clearFile(); appendMessage({ role: "assistant", content: "这批附件超过 30 MB，请分批发送。" }); return;
+        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
       }
       if (new Set(incoming.map(item => item.name.toLowerCase())).size !== incoming.length) {
-        clearFile(); appendMessage({ role: "assistant", content: "有多份附件同名，请改名或分批发送。" }); return;
+        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
       }
       selectedFiles = incoming; textarea.required = false; attachment.hidden = false;
       attachment.replaceChildren(make("span", { text: (zipNote ? zipNote + "：" : "") + incoming.map(item => item.name).join("、") }), button("移除", clearFile, "mentor-remove-attachment"));
@@ -726,13 +732,13 @@ function mentorPage() {
             }
             selectedFromZip = true;
             acceptStaffFiles(all, "已从压缩包解出 " + all.length + " 份文件" + (skippedAll.length ? "（跳过不支持：" + skippedAll.join("、") + "）" : ""));
-          } catch (error) { clearFile(); appendMessage({ role: "assistant", content: error.message }); }
+          } catch (error) { clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); }
         })();
         return;
       }
       const allowed = /\.(docx|pdf)$/i;
       if (!allowed.test(file.name) || file.size > 10 * 1024 * 1024 || file.size < 1) {
-        clearFile(); appendMessage({ role: "assistant", content: "请上传不超过 10 MB 的 Word DOCX 或 PDF。旧版 .doc 请另存为 .docx。" }); return;
+        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
       }
       selectedFile = file; textarea.required = false; attachment.hidden = false;
       attachment.replaceChildren(make("span", { text: file.name }), button("移除", clearFile, "mentor-remove-attachment"));
@@ -908,14 +914,14 @@ function mentorPage() {
             } catch (error) {
               progress.remove();
               confirm.disabled = false;
-              focusReplyTop(appendMessage({ role: "assistant", content: "执行未完成：" + error.message + "。请核对后重试。" }));
+              focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
             } finally { playGirlBack(); releaseExecution(); attach.disabled = false; }
           }, "btn");
           pendingOfficeButton = confirm;
           row.querySelector(".mentor-bubble").append(confirm);
         }
         focusReplyTop(row);
-      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: error.message + "。请补充信息后重试。" })); }
+      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }
       finally { playGirlBack(); release(); attach.disabled = false; }
     };
     form.addEventListener("submit", async event => {
@@ -954,7 +960,8 @@ function mentorPage() {
             clearFile();
           }
         } else {
-          result = await post(status.enabled ? "/api/agent/plan" : "/api/mentor/retrieve", status.enabled ? { question, history, conversationId: mentorConversationId ||= randomHex(16) } : { question, history });
+          const endpoint = !me ? (status.enabled ? "/api/mentor/chat" : "/api/mentor/retrieve") : (status.enabled ? "/api/agent/plan" : "/api/mentor/retrieve");
+          result = await post(endpoint, status.enabled && me ? { question, history, conversationId: mentorConversationId ||= randomHex(16) } : { question, history });
           if (status.enabled && result.deferred) result = await post("/api/mentor/chat", { question, history });
         }
         if (!alive()) return;
@@ -1001,7 +1008,7 @@ function mentorPage() {
               } catch (error) {
                 progress.remove();
                 confirm.disabled = false;
-                focusReplyTop(appendMessage({ role: "assistant", content: "执行未完成：" + error.message + "。请核对后重试。" }));
+                focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
               } finally { playGirlBack(); releaseExecution(); attach.disabled = false; }
             }, "btn");
             row.querySelector(".mentor-bubble").append(make("div", { className: "mentor-plan-preview" }, p(result.plan.preview)), confirm);
@@ -1010,10 +1017,10 @@ function mentorPage() {
           mentorHistory.push({ role: "user", content: displayQuestion });
           focusReplyTop(appendMessage({ role: "assistant", content: result.sources?.length ? "找到以下相关资料：" : "目前没有找到相关资料，请换个更具体的问法。", sources: result.sources }));
         }
-      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: error.code && /^M-/.test(error.code) ? mentorErrorText(error.code, error.message) : error.message + "。请稍后重试。" })); }
+      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }
       finally { playGirlBack(); release(); attach.disabled = false; }
     });
-  } catch (error) { shell.replaceChildren(notice(error.message, "error")); } })();
+  } catch (error) { shell.replaceChildren(notice(mentorErrorText(error), "error")); } })();
   return shell;
 }
 
