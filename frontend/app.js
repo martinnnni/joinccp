@@ -35,27 +35,57 @@ const make = (tag, props = {}, ...children) => {
 };
 const mentorTitle = () => (me && (me.role === "counselor" || me.role === "admin")) ? "办公助理" : "成长导师";
 const agentRouteLabel = route => ({ profile: "我的档案", forms: "资料下载", check: "材料提交", notifications: "通知中心" })[route] || route;
-const renderMarkdown = src => {
-  const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const inline = s => {
-    s = esc(s);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
-      '<a href="' + url.replace(/"/g, "&quot;") + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
-    return s;
-  };
+// 白名单域名才允许在助手回复中渲染为可点击外链，防止间接提示词注入诱导点击钓鱼链接。
+const trustedLinkUrl = raw => {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    const host = parsed.hostname.toLowerCase();
+    const allowed = host === "cauc.pw" || host === "joinccp.martinzhang.asia" || host === "cauc.edu.cn" || host.endsWith(".cauc.edu.cn") || (typeof location !== "undefined" && host === location.hostname.toLowerCase());
+    return allowed ? parsed.href : null;
+  } catch { return null; }
+};
+const appendInlineNodes = (parent, text) => {
+  const token = /`([^`]+)`|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let last = 0, match;
+  while ((match = token.exec(text)) !== null) {
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    if (match[1] !== undefined) {
+      parent.append(make("code", { text: match[1] }));
+    } else if (match[2] !== undefined) {
+      parent.append(make("strong", {}, make("em", { text: match[2] })));
+    } else if (match[3] !== undefined) {
+      parent.append(make("strong", { text: match[3] }));
+    } else if (match[4] !== undefined) {
+      parent.append(make("em", { text: match[4] }));
+    } else if (match[5] !== undefined && match[6] !== undefined) {
+      const safeHref = trustedLinkUrl(match[6]);
+      if (safeHref) parent.append(make("a", { href: safeHref, target: "_blank", rel: "noopener noreferrer", text: match[5] }));
+      else parent.append(document.createTextNode(match[5] + "（" + match[6] + "）"));
+    }
+    last = token.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+};
+const renderMarkdownFragment = src => {
+  const frag = document.createDocumentFragment();
   const lines = String(src ?? "").split("\n");
-  let out = "";
   let inCode = false, codeBuf = [];
-  let list = null, para = [];
-  const closeList = () => { if (list) { out += "</" + list + ">"; list = null; } };
-  const flushPara = () => { if (para.length) { out += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
+  let listEl = null, listType = null, para = [];
+  const closeList = () => { if (listEl) { frag.append(listEl); listEl = null; listType = null; } };
+  const flushPara = () => {
+    if (!para.length) return;
+    const pEl = document.createElement("p");
+    para.forEach((line, index) => {
+      if (index > 0) pEl.append(document.createElement("br"));
+      appendInlineNodes(pEl, line);
+    });
+    frag.append(pEl);
+    para = [];
+  };
   for (const line of lines) {
     if (/^\s*```/.test(line)) {
-      if (inCode) { out += "<pre><code>" + esc(codeBuf.join("\n")) + "</code></pre>"; codeBuf = []; inCode = false; }
+      if (inCode) { frag.append(make("pre", {}, make("code", { text: codeBuf.join("\n") }))); codeBuf = []; inCode = false; }
       else { inCode = true; codeBuf = []; closeList(); flushPara(); }
       continue;
     }
@@ -64,25 +94,40 @@ const renderMarkdown = src => {
     const ol = line.match(/^\s*\d+[.)]\s+(.*)/);
     if (ul) {
       flushPara();
-      if (list !== "ul") { closeList(); list = "ul"; out += "<ul>"; }
-      out += "<li>" + inline(ul[1]) + "</li>";
+      if (listType !== "ul") { closeList(); listType = "ul"; listEl = document.createElement("ul"); }
+      const li = document.createElement("li");
+      appendInlineNodes(li, ul[1]);
+      listEl.append(li);
       continue;
     }
     if (ol) {
       flushPara();
-      if (list !== "ol") { closeList(); list = "ol"; out += "<ol>"; }
-      out += "<li>" + inline(ol[1]) + "</li>";
+      if (listType !== "ol") { closeList(); listType = "ol"; listEl = document.createElement("ol"); }
+      const li = document.createElement("li");
+      appendInlineNodes(li, ol[1]);
+      listEl.append(li);
       continue;
     }
     closeList();
     if (/^\s*$/.test(line)) { flushPara(); continue; }
     const hh = line.match(/^(#{1,6})\s+(.*)/);
-    if (hh) { flushPara(); out += "<h" + hh[1].length + ">" + inline(hh[2]) + "</h" + hh[1].length + ">"; continue; }
+    if (hh) {
+      flushPara();
+      const hEl = document.createElement("h" + hh[1].length);
+      appendInlineNodes(hEl, hh[2]);
+      frag.append(hEl);
+      continue;
+    }
     para.push(line);
   }
   closeList(); flushPara();
-  if (inCode) out += "<pre><code>" + esc(codeBuf.join("\n")) + "</code></pre>";
-  return out;
+  if (inCode) frag.append(make("pre", {}, make("code", { text: codeBuf.join("\n") })));
+  return frag;
+};
+const renderMarkdown = src => {
+  const box = document.createElement("div");
+  box.append(renderMarkdownFragment(src));
+  return box.innerHTML;
 };
 const h = (text, cls = "page-title") => make("h1", { className: cls, text });
 const p = text => make("p", { text });
@@ -495,7 +540,7 @@ function recordsPage(page) {
   async function load() {
     const release = busy(body);
     try {
-      const data = await api("/api/admin/" + (recycle ? "recycle" : "operation-logs" + (cursor ? "?before=" + cursor : "")));
+      const data = await api(recycle ? "/api/admin/recycle" : (me?.role === "student" ? "/api/my/operation-logs" : "/api/admin/operation-logs") + (cursor ? "?before=" + cursor : ""));
       const items = recycle ? data.accounts : data.logs;
       if (!cursor) rows.replaceChildren();
       for (const item of items) {
@@ -509,7 +554,14 @@ function recordsPage(page) {
         ] : [
           displayTime(item.occurred_at), item.actor_name || item.actor_role || "访客",
           ({
-            login: "登录", submit_check: "提交材料",
+            login: "登录", login_failed: "登录失败", change_password: "修改密码",
+            submit_check: "提交材料", withdraw_check: "撤销材料", download_check: "下载学生材料",
+            download_form: "下载表格", upload_form: "上传表格", monitor_approve: "学生管理员初审",
+            set_deadline: "设置截止时间", office_execute: "执行办公助理任务",
+            bulk_advance: "批量推进阶段", bulk_review: "批量审阅材料", send_notifications: "发送站内通知",
+            create_invites: "生成辅导员邀请码", create_student: "新增学生", create_counselor: "新增辅导员",
+            update_student_profile: "更新学生档案", update_student_node: "更新培养节点", update_student_material: "更新材料状态",
+            set_monitor: "设置学生管理员", watermark_lookup: "核验追踪水印",
             archive_student: "学生移入回收站", archive_counselor: "辅导员移入回收站", restore_account: "恢复账号",
             view_profile: "查看培养档案", view_check: "打开材料提交", view_checks: "查看审阅队列",
             view_forms: "打开资料下载", view_notifications: "查看通知", view_admin: "打开工作台",
@@ -745,7 +797,7 @@ function mentorPage() {
     const appendMessage = item => {
       const row = make("div", { className: "mentor-row " + item.role });
       const msg = make("div", { className: "mentor-message" });
-      if (item.role === "assistant") msg.innerHTML = renderMarkdown(item.content || "");
+      if (item.role === "assistant") msg.replaceChildren(renderMarkdownFragment(item.content || ""));
       else msg.textContent = item.content || "";
       const body = make("div", { className: "mentor-bubble" }, msg);
       if (item.sources?.length) body.append(sourceView(item.sources));
@@ -1979,11 +2031,54 @@ function adminPage() {
       } catch (error) { feedback(notifyForm, error.message); }
       finally { release(); }
     });
-    const deadlineForm = make("form", { className: "inline-form" },
+    const deadlineForm = make("form", { className: "form-grid" },
       select("材料", "materialId", data.materials.map(x => [x.id, x.name])),
+      select("适用年级", "deadlineGrade", [["", "全部年级（全校全选）"], ...gradeChoices]),
+      select("适用专业", "deadlineMajor", [["", "全部专业"]]),
+      select("适用班级", "deadlineClass", [["", "全部班级"]]),
       field("截止日期", "deadlineDate", "date", true),
       field("时间（北京时间）", "deadlineTime", "text", true, "23:59"),
-      make("button", { className: "btn", type: "submit", text: "设置截止" }));
+      make("div", { className: "upload-actions", style: "grid-column:1/-1;justify-content:flex-start" },
+        make("button", { className: "btn", type: "submit", text: "设置截止" }),
+        button("清除该范围截止", async () => {
+          const release = busy(deadlineForm);
+          try {
+            const values = formData(deadlineForm);
+            const result = await post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: "", ...adminDeadlineScope(values) });
+            feedback(deadlineForm, result.message, "success");
+          } catch (error) { feedback(deadlineForm, error.message); }
+          finally { release(); }
+        }, "secondary")));
+    const adminDeadlineScope = values => values.deadlineClass
+      ? { scopeType: "class", scopeId: Number(values.deadlineClass) }
+      : values.deadlineMajor ? { scopeType: "major", scopeId: Number(values.deadlineMajor) }
+      : values.deadlineGrade ? { scopeType: "grade", scopeId: Number(values.deadlineGrade) }
+      : { scopeType: "all", scopeId: 0 };
+    const fillSelect = (el, rows, empty) => {
+      el.replaceChildren(make("option", { value: "", text: empty }), ...rows.map(([v, t]) => make("option", { value: v, text: t })));
+    };
+    const updateAdminDeadlineCascade = () => {
+      const gid = Number(deadlineForm.elements.deadlineGrade.value);
+      const mid = Number(deadlineForm.elements.deadlineMajor.value);
+      const majors = gid ? data.majors.filter(m => m.grade_id === gid) : [];
+      fillSelect(deadlineForm.elements.deadlineMajor, majors.map(m => [m.id, m.name]), gid ? "全部专业（本年级全选）" : "请先选择年级");
+      deadlineForm.elements.deadlineMajor.disabled = !gid;
+      if (gid && majors.some(m => m.id === mid)) deadlineForm.elements.deadlineMajor.value = String(mid);
+      const activeMid = Number(deadlineForm.elements.deadlineMajor.value);
+      const classes = activeMid ? data.classes.filter(c => c.major_id === activeMid) : [];
+      fillSelect(deadlineForm.elements.deadlineClass, classes.map(c => [c.id, c.name]), activeMid ? "全部班级" : "请先选择专业");
+      deadlineForm.elements.deadlineClass.disabled = !activeMid;
+    };
+    deadlineForm.elements.deadlineGrade.addEventListener("change", () => {
+      deadlineForm.elements.deadlineMajor.value = "";
+      deadlineForm.elements.deadlineClass.value = "";
+      updateAdminDeadlineCascade();
+    });
+    deadlineForm.elements.deadlineMajor.addEventListener("change", () => {
+      deadlineForm.elements.deadlineClass.value = "";
+      updateAdminDeadlineCascade();
+    });
+    updateAdminDeadlineCascade();
     deadlineForm.elements.deadlineDate.addEventListener("click", () => { try { deadlineForm.elements.deadlineDate.showPicker?.(); } catch {} });
     deadlineForm.elements.deadlineTime.placeholder = "例如 18:30";
     deadlineForm.elements.deadlineTime.pattern = "([01][0-9]|2[0-3]):[0-5][0-9]";
@@ -1994,7 +2089,7 @@ function adminPage() {
       const release = busy(deadlineForm);
       try {
         const values = formData(deadlineForm);
-        const result = await post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime });
+        const result = await post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime, ...adminDeadlineScope(values) });
         feedback(deadlineForm, result.message, "success");
       } catch (error) { feedback(deadlineForm, error.message); }
       finally { release(); }

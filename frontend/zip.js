@@ -23,6 +23,7 @@ export async function expandZip(file) {
     const base = (entry.name.split("/").pop() || entry.name).toLowerCase();
     baseCount.set(base, (baseCount.get(base) || 0) + 1);
   }
+  let totalExpandedBytes = 0;
   for (const entry of entries) {
     const base = entry.name.split("/").pop() || entry.name;
     let name = base;
@@ -32,8 +33,15 @@ export async function expandZip(file) {
       if (parent) name = parent + "-" + base;
     }
     if (used.has(name.toLowerCase())) { skipped.push(base + "（重名）"); continue; }
-    const item = new File([await entry.async("blob")], name);
-    if (!usable(item.name) || item.size < 1 || item.size > maxFileBytes) { skipped.push(base); continue; }
+    // 防解压炸弹：先校验 ZIP 头声明的解压大小，再读取内容并累加总大小上限。
+    const declaredSize = entry._data?.uncompressedSize;
+    if (typeof declaredSize === "number" && declaredSize > maxFileBytes) { skipped.push(base); continue; }
+    if (!usable(name)) { skipped.push(base); continue; }
+    const blob = await entry.async("blob");
+    if (blob.size < 1 || blob.size > maxFileBytes) { skipped.push(base); continue; }
+    totalExpandedBytes += blob.size;
+    if (totalExpandedBytes > maxBatchBytes) throw new Error("压缩包「" + file.name + "」解压后总大小超过 30 MB，请分批处理。");
+    const item = new File([blob], name);
     used.add(name.toLowerCase());
     files.push(item);
   }

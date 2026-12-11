@@ -76,6 +76,7 @@ export async function counselorWorkspace(shell, data, ui) {
     updateAddClasses();
     options(classForm.elements.majorId, data.majors.map(m => [m.id, m.name]), "请选择专业");
     updateNotifyClasses();
+    updateDeadlineOptions();
   }
   async function run(container, task, message) {
     const release = busy(container);
@@ -104,8 +105,48 @@ export async function counselorWorkspace(shell, data, ui) {
       await post("/api/admin/notifications", { title: values.title, content: values.content, audience: values.notifyClass ? { classId: Number(values.notifyClass) } : { majorId: Number(values.notifyMajor) } });
     }, "通知已发送");
   });
-  const deadlineForm = make("form", { className: "inline-form" }, select("材料", "materialId", data.materials.map(m => [m.id, m.name])),
-    field("截止日期", "deadlineDate", "date", true), field("时间（北京时间）", "deadlineTime", "text", true, "23:59"), make("button", { type: "submit", className: "btn", text: "保存截止时间" }));
+  const deadlineForm = make("form", { className: "form-grid" },
+    select("材料", "materialId", data.materials.map(m => [m.id, m.name])),
+    select("适用年级", "deadlineGrade", data.grades.map(g => [g.id, g.name + "（本年级全选）"]), data.grades[0]?.id ?? ""),
+    select("适用专业", "deadlineMajor", []),
+    select("适用班级", "deadlineClass", []),
+    field("截止日期", "deadlineDate", "date", true),
+    field("时间（北京时间）", "deadlineTime", "text", true, "23:59"),
+    make("div", { className: "upload-actions", style: "grid-column:1/-1;justify-content:flex-start" },
+      make("button", { type: "submit", className: "btn", text: "保存截止时间" }),
+      button("清除该范围截止", () => run(deadlineForm, () => {
+        const values = Object.fromEntries(new FormData(deadlineForm));
+        const scope = deadlineScope(values);
+        return post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: "", ...scope });
+      }, "已清除所选范围的截止时间"), "secondary")));
+  function deadlineScope(values) {
+    if (values.deadlineClass) return { scopeType: "class", scopeId: Number(values.deadlineClass) };
+    if (values.deadlineMajor) return { scopeType: "major", scopeId: Number(values.deadlineMajor) };
+    return { scopeType: "grade", scopeId: Number(values.deadlineGrade || data.grades[0]?.id || 0) };
+  }
+  function updateDeadlineOptions() {
+    const gradeSelect = deadlineForm.elements.deadlineGrade;
+    const majorSelect = deadlineForm.elements.deadlineMajor;
+    const classSelect = deadlineForm.elements.deadlineClass;
+    options(gradeSelect, data.grades.map(g => [g.id, g.name + "（本年级全选）"]), "当前年级");
+    if (!gradeSelect.value && data.grades[0]) gradeSelect.value = String(data.grades[0].id);
+    const gid = Number(gradeSelect.value);
+    const scopedMajors = gid ? data.majors.filter(m => m.grade_id === gid) : data.majors;
+    options(majorSelect, scopedMajors.map(m => [m.id, m.name]), "全部专业（本年级全选）");
+    const mid = Number(majorSelect.value);
+    options(classSelect, data.classes.filter(c => c.major_id === mid).map(c => [c.id, c.name]), mid ? "全部班级" : "请先选择专业");
+    classSelect.disabled = !mid;
+  }
+  deadlineForm.elements.deadlineGrade.addEventListener("change", () => {
+    deadlineForm.elements.deadlineMajor.value = "";
+    deadlineForm.elements.deadlineClass.value = "";
+    updateDeadlineOptions();
+  });
+  deadlineForm.elements.deadlineMajor.addEventListener("change", () => {
+    deadlineForm.elements.deadlineClass.value = "";
+    updateDeadlineOptions();
+  });
+  updateDeadlineOptions();
   deadlineForm.elements.deadlineDate.addEventListener("click", () => { try { deadlineForm.elements.deadlineDate.showPicker?.(); } catch {} });
   deadlineForm.elements.deadlineTime.placeholder = "例如 18:30";
   deadlineForm.elements.deadlineTime.pattern = "([01][0-9]|2[0-3]):[0-5][0-9]";
@@ -113,7 +154,7 @@ export async function counselorWorkspace(shell, data, ui) {
   deadlineForm.elements.deadlineTime.title = "请输入24小时制时间，例如18:30";
   deadlineForm.addEventListener("submit", event => { event.preventDefault(); run(deadlineForm, () => {
     const values = Object.fromEntries(new FormData(deadlineForm));
-    return post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime });
+    return post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime, ...deadlineScope(values) });
   }, "截止时间已保存"); });
   const addForm = make("form", { className: "inline-form" }, field("姓名", "name"), field("学号", "studentNo"),
     select("学生专业", "addMajor", [["", "请先选择专业"], ...data.majors.map(m => [m.id, m.name])]), select("班级", "classId", []),

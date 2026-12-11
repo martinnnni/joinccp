@@ -122,7 +122,9 @@ class StaticAssets {
   }
 
   async fetch(request) {
-    const pathname = decodeURIComponent(new URL(request.url).pathname);
+    let pathname;
+    try { pathname = decodeURIComponent(new URL(request.url).pathname); }
+    catch { return new Response("Bad request", { status: 400 }); }
     const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     if (!relative || relative === "_headers" || relative.includes("\0")) return new Response("Not found", { status: 404 });
     let target;
@@ -180,10 +182,16 @@ export function createRuntime() {
     FILES: new FileBucket(filesDirectory),
     ASSETS: new StaticAssets(assetsDirectory),
     AUTH_PEPPER: process.env.AUTH_PEPPER || "",
+    WATERMARK_SECRET: process.env.WATERMARK_SECRET || "",
+    JIT_SECRET: process.env.JIT_SECRET || "",
     BOOTSTRAP_TOKEN: process.env.BOOTSTRAP_TOKEN || "",
     DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY || "",
     RAG_MIN_SIMILARITY: process.env.RAG_MIN_SIMILARITY || "0.32",
-    INTENT_MODEL: process.env.INTENT_MODEL || "deepseek-flash"
+    INTENT_MODEL: process.env.INTENT_MODEL || "deepseek-flash",
+    AGENT_ACTIONS_ENABLED: process.env.AGENT_ACTIONS_ENABLED ?? "true",
+    OFFICE_AGENT_ENABLED: process.env.OFFICE_AGENT_ENABLED ?? "true",
+    GUEST_IP_DAILY_LIMIT: process.env.GUEST_IP_DAILY_LIMIT || "",
+    USER_AI_DAILY_LIMIT: process.env.USER_AI_DAILY_LIMIT || ""
   };
   return { env, db, paths: { root, dataDirectory, databasePath, filesDirectory, assetsDirectory } };
 }

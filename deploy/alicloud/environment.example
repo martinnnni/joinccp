@@ -4,9 +4,11 @@ DATA_DIR=/var/lib/joinccp
 DATABASE_PATH=/var/lib/joinccp/joinccp.sqlite
 FILES_DIR=/var/lib/joinccp/files
 ASSETS_DIR=/opt/joinccp/current/public
-ALLOWED_HOSTS=cauc.pw,39.106.66.43,localhost,127.0.0.1
+ALLOWED_HOSTS=cauc.pw,localhost,127.0.0.1
 MAX_BODY_BYTES=37748736
 MAX_CONNECTIONS=256
+# 地理围栏额外放行 IP（逗号分隔；留空表示仅放行中国大陆 IP，不再依赖源码默认值）。
+# GEOFENCE_ALLOW_IPS=
 # 下面是单个来源 IP 的网关限额；校内共享出口较多时可按监控结果上调。
 RATE_ASSET_PER_MINUTE=1200
 RATE_API_PER_MINUTE=600
@@ -16,9 +18,16 @@ RATE_AI_PER_MINUTE=60
 RATE_AGENT_PER_MINUTE=20
 RATE_UPLOAD_PER_10_MINUTES=120
 AUTH_PEPPER=replace-with-the-existing-production-value
+# 可选独立密钥，未配置时回退至 AUTH_PEPPER（推荐按用途分离便于独立轮换）。
+# WATERMARK_SECRET=replace-with-a-random-32+-char-value
+# JIT_SECRET=replace-with-a-random-32+-char-value
 BOOTSTRAP_TOKEN=replace-with-a-random-value
 DEEPSEEK_API_KEY=replace-with-the-api-key
 RAG_MIN_SIMILARITY=0.32
 INTENT_MODEL=deepseek-flash
-# 学生成长导师「站内操作」开关；设为 false 时只保留问答，关闭全部站内动作。
+# AI 配额：未登录访客按来源 IP 每日上限；已登录账号每日上限。
+GUEST_IP_DAILY_LIMIT=30
+USER_AI_DAILY_LIMIT=120
+# 学生成长导师「站内操作」与「办公助理」熔断开关；设为 false 立即关闭。
 AGENT_ACTIONS_ENABLED=true
+OFFICE_AGENT_ENABLED=true

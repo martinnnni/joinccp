@@ -12,7 +12,7 @@ const port = Number(process.env.PORT || 8787);
 const hosts = allowedHosts(process.env.ALLOWED_HOSTS);
 const mainlandAllowed = loadMainlandGate();
 const maximumBodyBytes = Number(process.env.MAX_BODY_BYTES || 36 * 1024 * 1024);
-const csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+const csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'";
 const rateLimits = {
   asset: new FixedWindowLimiter({ limit: Number(process.env.RATE_ASSET_PER_MINUTE || 1200), windowMs: 60000 }),
   api: new FixedWindowLimiter({ limit: Number(process.env.RATE_API_PER_MINUTE || 600), windowMs: 60000 }),
@@ -22,6 +22,25 @@ const rateLimits = {
   agent: new FixedWindowLimiter({ limit: Number(process.env.RATE_AGENT_PER_MINUTE || 20), windowMs: 60000 }),
   upload: new FixedWindowLimiter({ limit: Number(process.env.RATE_UPLOAD_PER_10_MINUTES || 120), windowMs: 10 * 60000 })
 };
+
+class BodyTooLargeError extends Error {
+  constructor() { super("请求内容过大"); this.status = 413; }
+}
+
+function boundedBody(incoming, limit) {
+  let received = 0;
+  return Readable.toWeb(incoming).pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      received += chunk.byteLength;
+      if (received > limit) {
+        incoming.destroy();
+        controller.error(new BodyTooLargeError());
+        return;
+      }
+      controller.enqueue(chunk);
+    }
+  }));
+}
 
 function requestUrl(request) {
   const forwarded = String(request.headers["x-forwarded-proto"] || "").split(",")[0].trim();
@@ -71,6 +90,8 @@ const server = createServer(async (incoming, outgoing) => {
     }
     headers.set("cf-connecting-ip", clientIp);
     headers.set("x-real-ip", clientIp);
+    // 覆写外部传入的 X-Forwarded-For，避免客户端伪造审计来源 IP。
+    headers.set("x-forwarded-for", clientIp);
     const method = incoming.method || "GET";
     const pathname = new URL(requestUrl(incoming)).pathname;
     const category = requestClass(pathname, method);
@@ -86,7 +107,7 @@ const server = createServer(async (incoming, outgoing) => {
     const request = new Request(requestUrl(incoming), {
       method,
       headers,
-      ...(method === "GET" || method === "HEAD" ? {} : { body: Readable.toWeb(incoming), duplex: "half" })
+      ...(method === "GET" || method === "HEAD" ? {} : { body: boundedBody(incoming, maximumBodyBytes), duplex: "half" })
     });
     const background = [];
     const response = await worker.fetch(request, env, { waitUntil(task) { background.push(Promise.resolve(task)); } });
@@ -95,6 +116,10 @@ const server = createServer(async (incoming, outgoing) => {
       for (const result of results) if (result.status === "rejected") console.error("background task failed", result.reason);
     });
   } catch (error) {
+    if (error instanceof BodyTooLargeError || error?.cause instanceof BodyTooLargeError) {
+      if (!outgoing.headersSent) outgoing.writeHead(413, { "content-type": "application/json; charset=utf-8", connection: "close" });
+      return outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 413) : { ok: false, error: "请求内容过大" }));
+    }
     console.error("request failed", error);
     if (!outgoing.headersSent) outgoing.writeHead(500, { "content-type": "application/json; charset=utf-8" });
     outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 500) : { ok: false, error: "服务器暂不可用" }));

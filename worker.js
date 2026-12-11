@@ -6,7 +6,7 @@ import { isAssistantPath, mentorErrorPayload } from "./mentor-errors.js";
 import { guestDevice, guestCookie, withGuestQuota } from "./mentor-guest.js";
 import { classifyIntent, decideMentorRoute, chitchatMessages, isIdentityQuestion } from "./mentor-routing.js";
 import { isPersonalQuestion, isSiteHelpQuestion, personalMatches, isSelfIdentityQuestion, isChineseQuestion, isPartyDomainQuestion } from "./mentor-personal.js";
-import { identifyMessages, parseIdentification, reviewMessages, parseReview, formatReview } from "./mentor-review.js";
+import { identifyMessages, parseIdentification, reviewMessages, parseReview, formatReview, redactSensitivePii } from "./mentor-review.js";
 import { isCurrentTimeQuestion, getCurrentTime } from "./mentor-time.js";
 import { officeMessages, parseOfficePlan } from "./office-agent.js";
 import { decideAgentPolicy, protectedMentorIntent } from "./agent-policy.js";
@@ -74,10 +74,23 @@ function validName(value) { return /^[a-zA-Z0-9_.-]{3,40}$/.test(value); }
 function validHex(value, length) { return new RegExp("^[a-f0-9]{" + length + "}$").test(value); }
 function sessionCookie(request) { return /(?:^|; )session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get("cookie") || "")?.[1] || ""; }
 const deviceCookie = guestDevice;
+function trustedIp(request) {
+  return clean(request.headers.get("CF-Connecting-IP") || request.headers.get("X-Real-IP") || "", 64) || null;
+}
+function watermarkSecret(env) {
+  const secret = env.WATERMARK_SECRET || env.AUTH_PEPPER;
+  assert(secret?.length >= 32, "服务器未配置水印密钥", 503);
+  return secret;
+}
+function jitSecret(env) {
+  const secret = env.JIT_SECRET || env.AUTH_PEPPER;
+  assert(secret?.length >= 32, "服务器未配置认证密钥", 503);
+  return secret;
+}
 async function currentUser(request, env) {
   const token = sessionCookie(request);
   if (!token) return null;
-  return env.DB.prepare("SELECT u.id,u.username,u.role,u.department_id,u.grade_id,u.major_id,u.class_id,u.must_change_password,COALESCE(NULLIF(u.name,''),p.name) AS name,p.student_no,p.major,p.grade,p.phone,p.applied_at,p.current_stage_slug,p.current_node_slug,p.node_entered_at,p.is_graduate,cl.name AS class_name,cl.major_id AS class_major_id,m.name AS major_name,m.college_id AS major_college_id,d.name AS college_name,g.name AS grade_name,CASE WHEN cl.monitor_user_id=u.id THEN 1 ELSE 0 END AS is_monitor FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN profiles p ON p.user_id=u.id LEFT JOIN classes cl ON cl.id=u.class_id LEFT JOIN majors m ON m.id=COALESCE(u.major_id,cl.major_id) LEFT JOIN departments d ON d.id=COALESCE(u.department_id,m.college_id) LEFT JOIN grades g ON g.id=COALESCE(u.grade_id,m.grade_id) WHERE s.token_hash=? AND s.expires_at>? AND u.deleted_at IS NULL")
+  return env.DB.prepare("SELECT u.id,u.username,u.role,u.department_id,u.grade_id,u.major_id,u.class_id,u.must_change_password,COALESCE(NULLIF(u.name,''),p.name) AS name,p.student_no,p.major,p.grade,p.phone,p.applied_at,p.current_stage_slug,p.current_node_slug,p.node_entered_at,p.is_graduate,cl.name AS class_name,cl.major_id AS class_major_id,COALESCE(u.major_id,cl.major_id) AS effective_major_id,COALESCE(u.grade_id,m.grade_id) AS effective_grade_id,m.name AS major_name,m.college_id AS major_college_id,d.name AS college_name,g.name AS grade_name,CASE WHEN cl.monitor_user_id=u.id THEN 1 ELSE 0 END AS is_monitor FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN profiles p ON p.user_id=u.id LEFT JOIN classes cl ON cl.id=u.class_id LEFT JOIN majors m ON m.id=COALESCE(u.major_id,cl.major_id) LEFT JOIN departments d ON d.id=COALESCE(u.department_id,m.college_id) LEFT JOIN grades g ON g.id=COALESCE(u.grade_id,m.grade_id) WHERE s.token_hash=? AND s.expires_at>? AND u.deleted_at IS NULL")
     .bind(await sha256(token), iso()).first();
 }
 const bodyJson = request => request.json().catch(() => ({}));
@@ -103,35 +116,52 @@ function secured(response) {
   response.headers.set("x-content-type-options", "nosniff");
   response.headers.set("x-frame-options", "DENY");
   response.headers.set("referrer-policy", "strict-origin-when-cross-origin");
-  response.headers.set("permissions-policy", "camera=(), microphone=(), geolocation=()");
+  response.headers.set("permissions-policy", "camera=(self), microphone=(), geolocation=()");
   response.headers.set("x-robots-tag", "noindex, nofollow");
   return response;
 }
 function requireSecret(env) { assert(env.AUTH_PEPPER?.length >= 32, "服务器未配置认证密钥", 503); }
 async function loginLimit(env, request, username, increment = false) {
-  const ip = clean(request.headers.get("CF-Connecting-IP") || "local", 80);
-  const key = await sha256(ip + ":" + username.toLowerCase());
+  const ip = clean(trustedIp(request) || "local", 80);
+  const lower = username.toLowerCase();
+  const key = await sha256(ip + ":" + lower);
+  const acctKey = await sha256("acct:" + lower);
+  const now = iso();
   const row = await env.DB.prepare("SELECT count,reset_at FROM login_attempts WHERE key=?").bind(key).first();
-  const count = row && row.reset_at > iso() ? row.count : 0;
+  const count = row && row.reset_at > now ? row.count : 0;
   assert(count < 8, "尝试过多，请 15 分钟后再试", 429);
-  if (increment) await env.DB.prepare("INSERT INTO login_attempts(key,count,reset_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,reset_at=excluded.reset_at")
-    .bind(key, count + 1, count ? row.reset_at : new Date(Date.now() + 900000).toISOString()).run();
+  const acctRow = await env.DB.prepare("SELECT count,reset_at FROM login_attempts WHERE key=?").bind(acctKey).first();
+  const acctCount = acctRow && acctRow.reset_at > now ? acctRow.count : 0;
+  assert(acctCount < 24, "该账号尝试次数过多，请 15 分钟后再试", 429);
+  if (increment) {
+    const expiry = new Date(Date.now() + 900000).toISOString();
+    await env.DB.prepare("INSERT INTO login_attempts(key,count,reset_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,reset_at=excluded.reset_at")
+      .bind(key, count + 1, count ? row.reset_at : expiry).run();
+    await env.DB.prepare("INSERT INTO login_attempts(key,count,reset_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,reset_at=excluded.reset_at")
+      .bind(acctKey, acctCount + 1, acctCount ? acctRow.reset_at : expiry).run();
+  }
   return key;
 }
-async function startSession(env, userId) {
+async function startSession(env, userId, role = "student") {
   const token = randomHex();
+  // 管理员与辅导员会话有效期收紧至 24 小时，学生保持 7 天。
+  const maxAge = role === "admin" || role === "counselor" ? 86400 : 7 * 86400;
   await env.DB.prepare("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)")
-    .bind(await sha256(token), userId, new Date(Date.now() + 7 * 86400000).toISOString()).run();
-  return "session=" + token + "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=604800";
+    .bind(await sha256(token), userId, new Date(Date.now() + maxAge * 1000).toISOString()).run();
+  return "session=" + token + "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=" + maxAge;
 }
-async function authRoutes(request, env, path, audit) {
+async function authRoutes(request, env, path, audit, user = null) {
   if (path === "/api/config" && request.method === "GET") {
     const count = await env.DB.prepare("SELECT count(*) AS n FROM users").first();
+    const headers = deviceCookie(request) ? {} : { "set-cookie": guestCookie(randomHex(16)) };
+    // 未登录不暴露全校学院、年级、专业、班级和班长 ID。
+    if (!user) {
+      return json({ ok: true, initialized: count.n > 0, colleges: [], grades: [], majors: [], classes: [], aiEnabled: !!env.DEEPSEEK_API_KEY }, 200, headers);
+    }
     const colleges = await env.DB.prepare("SELECT id,name FROM departments ORDER BY name").all();
     const grades = await env.DB.prepare("SELECT id,college_id,name FROM grades ORDER BY id").all();
     const majors = await env.DB.prepare("SELECT id,college_id,grade_id,name FROM majors ORDER BY id").all();
     const classes = await env.DB.prepare("SELECT id,major_id,name,monitor_user_id FROM classes ORDER BY id").all();
-    const headers = deviceCookie(request) ? {} : { "set-cookie": guestCookie(randomHex(16)) };
     return json({ ok: true, initialized: count.n > 0, colleges: colleges.results, grades: grades.results, majors: majors.results, classes: classes.results, aiEnabled: !!env.DEEPSEEK_API_KEY }, 200, headers);
   }
   if (path === "/api/auth/challenge" && request.method === "GET") {
@@ -154,7 +184,8 @@ async function authRoutes(request, env, path, audit) {
     assert(validName(username) && validHex(data.salt, 32) && validHex(data.verifier, 64), "账号资料无效");
     const verifier = await hmac(env.AUTH_PEPPER, username.toLowerCase() + ":" + data.verifier);
     const result = await env.DB.prepare("INSERT INTO users(username,password_salt,password_verifier,role) VALUES(?,?,?,'admin')").bind(username, data.salt, verifier).run();
-    return json({ ok: true }, 201, { "set-cookie": await startSession(env, result.meta.last_row_id) });
+    audit.action = "bootstrap_admin"; audit.targets = username;
+    return json({ ok: true }, 201, { "set-cookie": await startSession(env, result.meta.last_row_id, "admin") });
   }
   if (path === "/api/register" && request.method === "POST") {
     requireSecret(env);
@@ -177,7 +208,8 @@ async function authRoutes(request, env, path, audit) {
       userId = result.meta.last_row_id;
       const updated = await env.DB.prepare("UPDATE invites SET used_by=? WHERE id=? AND used_by IS NULL").bind(userId, invite.id).run();
       assert(updated.meta.changes === 1, "邀请码已被使用", 409);
-      return json({ ok: true, username }, 201, { "set-cookie": await startSession(env, userId) });
+      audit.user = { id: userId, role: invite.role }; audit.action = "register_counselor"; audit.targets = username;
+      return json({ ok: true, username }, 201, { "set-cookie": await startSession(env, userId, invite.role) });
     } catch (error) {
       if (userId) await env.DB.prepare("DELETE FROM users WHERE id=?").bind(userId).run();
       if (String(error).includes("UNIQUE")) throw new HttpError(409, "用户名已存在");
@@ -190,6 +222,8 @@ async function authRoutes(request, env, path, audit) {
     const username = clean(data.username, 40), verifier = clean(data.verifier, 64);
     assert(validName(username) && validHex(verifier, 64), "账号资料无效");
     const limitKey = await loginLimit(env, request, username, true);
+    audit.action = "login_failed";
+    audit.targets = username;
     const row = await env.DB.prepare("SELECT id,role,password_verifier,must_change_password,reset_password FROM users WHERE username=? COLLATE NOCASE AND deleted_at IS NULL").bind(username).first();
     const initialPassword = clean(data.initialPassword, 100);
     const got = row?.must_change_password && !row?.reset_password
@@ -199,7 +233,7 @@ async function authRoutes(request, env, path, audit) {
     await env.DB.prepare("DELETE FROM login_attempts WHERE key=?").bind(limitKey).run();
     audit.user = { id: row.id, role: row.role };
     audit.action = "login";
-    return json({ ok: true }, 200, { "set-cookie": await startSession(env, row.id) });
+    return json({ ok: true }, 200, { "set-cookie": await startSession(env, row.id, row.role) });
   }
   if (path === "/api/logout" && request.method === "POST") {
     const token = sessionCookie(request);
@@ -209,8 +243,10 @@ async function authRoutes(request, env, path, audit) {
   return null;
 }
 
-async function changePassword(request, env, user) {
+async function changePassword(request, env, user, audit = {}) {
   requireSecret(env);
+  audit.action = "change_password";
+  const limitKey = await loginLimit(env, request, "pw:" + user.username, true);
   const data = await bodyJson(request);
   assert(validHex(data.newVerifier, 64) && validHex(data.newSalt, 32), "密码资料无效");
   const row = await env.DB.prepare("SELECT password_verifier,must_change_password,reset_password FROM users WHERE id=?").bind(user.id).first();
@@ -224,21 +260,44 @@ async function changePassword(request, env, user) {
   } else assert(validHex(data.oldVerifier, 64), "密码资料无效");
   const replacement = await hmac(env.AUTH_PEPPER, user.username.toLowerCase() + ":" + data.newVerifier);
   await env.DB.prepare("UPDATE users SET password_salt=?,password_verifier=?,must_change_password=0,reset_password=0 WHERE id=?").bind(data.newSalt, replacement, user.id).run();
-  const tokenHash = await sha256(sessionCookie(request));
-  await env.DB.prepare("DELETE FROM sessions WHERE user_id=? AND token_hash<>?").bind(user.id, tokenHash).run();
-  return json({ ok: true });
+  await env.DB.prepare("DELETE FROM login_attempts WHERE key=?").bind(limitKey).run();
+  // 改密后销毁全部旧会话并签发全新会话 Cookie（Session Regeneration）。
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id).run();
+  return json({ ok: true }, 200, { "set-cookie": await startSession(env, user.id, user.role) });
+}
+
+async function applyStudentDeadlines(env, user, materials) {
+  if (!materials.length) return materials;
+  const scoped = [];
+  try {
+    const classId = user.class_id || 0;
+    const majorId = user.effective_major_id || user.class_major_id || user.major_id || 0;
+    const gradeId = user.effective_grade_id || user.grade_id || 0;
+    const rows = await env.DB.prepare(
+      "SELECT material_id,scope_type,scope_id,deadline FROM material_deadlines WHERE (scope_type='all' AND scope_id=0) OR (scope_type='grade' AND scope_id=?) OR (scope_type='major' AND scope_id=?) OR (scope_type='class' AND scope_id=?)"
+    ).bind(gradeId, majorId, classId).all();
+    scoped.push(...(rows?.results || []));
+  } catch { return materials; }
+  const rank = { all: 1, grade: 2, major: 3, class: 4 };
+  const best = new Map();
+  for (const row of scoped) {
+    const prev = best.get(row.material_id);
+    if (!prev || rank[row.scope_type] > rank[prev.scope_type]) best.set(row.material_id, row);
+  }
+  return materials.map(item => ({ ...item, deadline: best.get(item.id)?.deadline ?? item.deadline ?? null }));
 }
 
 async function studentRoutes(request, env, path, user) {
-  if (path === "/api/me" && request.method === "GET") return json({ ok: true, user, watermark: await watermarkIdentity(user, env.AUTH_PEPPER) });
+  if (path === "/api/me" && request.method === "GET") return json({ ok: true, user, watermark: await watermarkIdentity(user, watermarkSecret(env)) });
   if (path === "/api/profile" && request.method === "GET") {
     assert(user.role === "student", "仅学生可查看个人档案", 403);
     const stage = await env.DB.prepare("SELECT * FROM stages WHERE slug=?").bind(user.current_stage_slug).first();
     const node = await env.DB.prepare("SELECT * FROM nodes WHERE slug=?").bind(user.current_node_slug).first();
     const next = node ? await env.DB.prepare("SELECT * FROM nodes WHERE stage_slug=? AND position>? ORDER BY position LIMIT 1").bind(node.stage_slug, node.position).first() : null;
-    const materials = await env.DB.prepare("SELECT m.*,r.status,r.id AS record_id,r.r2_key,c.id AS check_id,c.review_status,c.review_note,c.monitor_approved,c.checked_at,c.monitor_approved_at,c.reviewed_at,c.viewed_at FROM materials m LEFT JOIN material_records r ON r.material_id=m.id AND r.student_id=? LEFT JOIN checks c ON c.id=(SELECT id FROM checks WHERE student_id=r.student_id AND material_id=m.id ORDER BY id DESC LIMIT 1) WHERE m.stage_slug=? ORDER BY m.id").bind(user.id, user.current_stage_slug).all();
+    const materialsRaw = await env.DB.prepare("SELECT m.*,r.status,r.id AS record_id,r.r2_key,c.id AS check_id,c.review_status,c.review_note,c.monitor_approved,c.checked_at,c.monitor_approved_at,c.reviewed_at,c.viewed_at FROM materials m LEFT JOIN material_records r ON r.material_id=m.id AND r.student_id=? LEFT JOIN checks c ON c.id=(SELECT id FROM checks WHERE student_id=r.student_id AND material_id=m.id ORDER BY id DESC LIMIT 1) WHERE m.stage_slug=? ORDER BY m.id").bind(user.id, user.current_stage_slug).all();
+    const materials = await applyStudentDeadlines(env, user, materialsRaw.results);
     const history = await env.DB.prepare("SELECT id,material_id,filename,checked_at,monitor_approved_at,reviewed_at,review_status,review_note FROM checks WHERE student_id=? AND material_id IN (SELECT id FROM materials WHERE stage_slug=?) ORDER BY id DESC LIMIT 150").bind(user.id, user.current_stage_slug).all();
-    return json({ ok: true, profile: user, college: user.college_name || "", major: user.major_name || "", className: user.class_name || "", stage, node, next, materials: materials.results, submissionHistory: history.results });
+    return json({ ok: true, profile: user, college: user.college_name || "", major: user.major_name || "", className: user.class_name || "", stage, node, next, materials, submissionHistory: history.results });
   }
   if (path === "/api/materials" && request.method === "GET") {
     const materials = await env.DB.prepare("SELECT id,slug,name,stage_slug,category,fill_method FROM materials ORDER BY id").all();
@@ -288,6 +347,35 @@ async function deepSeekContent(env, payload) {
   if (typeof content !== "string" || !content.trim()) throw mentorFailure("M-106");
   return content.trim();
 }
+const shanghaiToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+async function enforceUserAiQuota(env, user) {
+  if (!user) return;
+  const limit = Number(env.USER_AI_DAILY_LIMIT || 120);
+  if (!Number.isFinite(limit) || limit <= 0) return;
+  const day = shanghaiToday();
+  try {
+    const checkStmt = env.DB.prepare("SELECT request_count FROM mentor_usage WHERE user_id=? AND day=?");
+    if (typeof checkStmt?.bind !== "function") return;
+    const checkBound = checkStmt.bind(user.id, day);
+    if (typeof checkBound?.first !== "function") return;
+    const existing = await checkBound.first();
+    if (typeof existing?.request_count === "number" && existing.request_count >= limit) throw mentorFailure("M-103", 429);
+    const reserveStmt = env.DB.prepare("INSERT INTO mentor_usage(user_id,day,request_count) VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET request_count=mentor_usage.request_count+1 WHERE mentor_usage.request_count<? RETURNING request_count");
+    const reserved = await reserveStmt.bind(user.id, day, limit).first();
+    if (reserved === null && typeof existing?.request_count === "number") throw mentorFailure("M-103", 429);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+  }
+}
+function guestKnowledgeAnswer(question, matches) {
+  if (!matches.length) {
+    return "当前未登录，仅支持站内培养流程与材料知识库检索；未检索到直接匹配条目。请登录后使用完整成长导师问答与个人档案查询。";
+  }
+  const summary = matches.slice(0, 3).map((item, idx) =>
+    `【${idx + 1}】${item.title} · ${item.section}\n${item.text.slice(0, 260).trim()}${item.text.length > 260 ? "…" : ""}`
+  ).join("\n\n");
+  return `以下为站内公开资料检索结果（未登录仅提供知识库检索，登录后可使用完整 AI 成长导师）：\n\n${summary}`;
+}
 async function logMentorQuestion(env, user, question, decision) {
   try {
     await env.DB.prepare("INSERT INTO mentor_question_logs(user_id,question,intent,top_similarity,outcome) VALUES(?,?,?,?,?)")
@@ -319,9 +407,10 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
     if (!enabled) throw mentorFailure("M-100");
     const data = await bodyJson(request);
     const filename = clean(data.filename, 150);
-    const content = String(data.text ?? "").replace(/\0/g, "").trim();
+    const content = redactSensitivePii(String(data.text ?? "").replace(/\0/g, "").trim());
     assert(/\.(docx|pdf)$/i.test(filename), "只支持 Word DOCX 或 PDF 文件");
     assert(content.length >= 20 && content.length <= 20000, "文档可识别文字需在 20 至 20000 字之间");
+    await enforceUserAiQuota(env, user);
     const catalog = (await env.DB.prepare("SELECT m.id,m.name,s.name AS stage_name FROM materials m JOIN stages s ON s.slug=m.stage_slug ORDER BY s.position,m.id").all()).results;
     const identification = await deepSeekContent(env, { model: mentorConfig(env).classifierModel,
       messages: identifyMessages(filename, content, catalog), response_format: { type: "json_object" }, reasoning_effort: "none", stream: false, max_tokens: 160 });
@@ -383,7 +472,16 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
       }
       return json({ ok: true, answer, sources: [], route: "identity", intent: "business" });
     }
+    // 未登录访客仅走零成本本地知识库检索，不触发外部付费 LLM 调用。
+    if (!user) {
+      const matches = retrieve(question, { previousQuestion });
+      const sources = publicSources(matches);
+      const topSimilarity = matches.length ? Math.max(...matches.map(item => item.similarity)) : null;
+      await logMentorQuestion(env, null, question, { intent: "business", outcome: matches.length ? "answered" : "refused", topSimilarity });
+      return json({ ok: true, answer: guestKnowledgeAnswer(question, matches), sources, route: "guest_kb", intent: "business" });
+    }
     if (!enabled) throw mentorFailure("M-100");
+    await enforceUserAiQuota(env, user);
     const config = mentorConfig(env);
     const classification = isIdentityQuestion(question)
       ? { intent: "chitchat", reason: "身份问题" }
@@ -459,6 +557,12 @@ export async function checkRoutes(request, env, path, user, audit = {}) {
     }
     const material = await env.DB.prepare("SELECT id,name FROM materials WHERE id=?").bind(materialId).first();
     assert(material, "材料类型不存在", 404);
+    try {
+      const stored = await env.DB.prepare("SELECT COUNT(*) AS n FROM checks WHERE student_id=?").bind(user.id).first();
+      if (typeof stored?.n === "number") assert(stored.n < 200, "个人历史提交文件数已达上限，请先撤销无效提交或联系辅导员清理", 429);
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+    }
     let results;
     try { results = validateResults(JSON.parse(String(form.get("results") || "[]"))); }
     catch { throw new HttpError(400, "质检结果无效"); }
@@ -535,6 +639,7 @@ export async function checkRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/checks/monitor-approve" && request.method === "POST") {
     assert(user.role === "student" && user.is_monitor && user.class_id, "仅学生管理员可执行此操作", 403);
     const ids = selectedIds((await bodyJson(request)).checkIds);
+    audit.action = "monitor_approve";
     audit.targets = ids.join(",");
     const marks = ids.map(() => "?").join(",");
     const rows = await env.DB.prepare("SELECT c.id,c.student_id,c.monitor_approved,c.review_status,u.class_id FROM checks c JOIN users u ON u.id=c.student_id WHERE u.deleted_at IS NULL AND c.id IN (" + marks + ") AND c.id=(SELECT MAX(previous.id) FROM checks previous WHERE previous.student_id=c.student_id AND previous.material_id=c.material_id)").bind(...ids).all();
@@ -559,6 +664,8 @@ export async function checkRoutes(request, env, path, user, audit = {}) {
       return json({ ok: true, results: results.results });
     }
     if (match[2] === "file") {
+      audit.action = "download_check";
+      audit.targets = "check:" + row.id;
       if (user.role !== "student" || user.id !== row.student_id) {
         await env.DB.prepare("UPDATE checks SET viewed_at=COALESCE(viewed_at,?),viewed_by=COALESCE(viewed_by,?) WHERE id=?").bind(iso(), user.id, row.id).run();
       }
@@ -571,12 +678,17 @@ export async function checkRoutes(request, env, path, user, audit = {}) {
     assert(user.role === "student", "仅学生可撤销提交", 403);
     const row = await env.DB.prepare("SELECT c.*,m.name AS material_name FROM checks c JOIN materials m ON m.id=c.material_id WHERE c.id=?").bind(id(match[1])).first();
     assert(row && row.student_id === user.id, "提交记录不存在", 404);
+    const latest = await env.DB.prepare("SELECT id FROM checks WHERE student_id=? AND material_id=? ORDER BY id DESC LIMIT 1").bind(user.id, row.material_id).first();
+    assert(!latest || latest.id === row.id, "只能撤销最新一次提交记录", 409);
     assert(row.review_status === "待审阅", "材料已开始审阅，无法撤销", 409);
     assert(!row.viewed_at, "辅导员或学生管理员已查看该材料，无法撤销", 409);
+    const previous = await env.DB.prepare("SELECT r2_key,filename,checked_at,review_status FROM checks WHERE student_id=? AND material_id=? AND id<>? ORDER BY id DESC LIMIT 1").bind(user.id, row.material_id, row.id).first();
+    const restoredStatus = !previous ? "未交" : previous.review_status === "已通过" ? "已通过" : previous.review_status === "退回修改" ? "未交" : "已交";
     await env.DB.batch([
       env.DB.prepare("DELETE FROM check_results WHERE check_id=?").bind(row.id),
       env.DB.prepare("DELETE FROM checks WHERE id=?").bind(row.id),
-      env.DB.prepare("UPDATE material_records SET status='未交',r2_key=NULL,filename=NULL,submitted_at=NULL WHERE student_id=? AND material_id=?").bind(user.id, row.material_id)
+      env.DB.prepare("UPDATE material_records SET status=?,r2_key=?,filename=?,submitted_at=? WHERE student_id=? AND material_id=?")
+        .bind(restoredStatus, previous?.r2_key ?? null, previous?.filename ?? null, previous ? previous.checked_at : null, user.id, row.material_id)
     ]);
     await env.FILES.delete(row.r2_key).catch(() => {});
     audit.action = "withdraw_check";
@@ -593,7 +705,7 @@ function fileResponse(object, filename, mime) {
     "cache-control": "private, no-store"
   } });
 }
-export async function formRoutes(request, env, path, user) {
+export async function formRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/forms" && request.method === "GET") {
     const stages = await env.DB.prepare("SELECT slug,position,name FROM stages ORDER BY position").all();
     const rows = user.role === "admin"
@@ -624,6 +736,7 @@ export async function formRoutes(request, env, path, user) {
     try {
       const saved = await env.DB.prepare("INSERT INTO form_templates(stage_slug,department_id,title,filename,r2_key,uploaded_by,upload_id) VALUES(?,?,?,?,?,?,?)")
         .bind(stageSlug, departmentId, title, filename, key, user.id, uploadId).run();
+      audit.action = "upload_form"; audit.targets = title;
       return json({ ok: true, id: saved.meta.last_row_id }, 201);
     } catch (error) { await env.FILES.delete(key); throw error; }
   }
@@ -634,6 +747,7 @@ export async function formRoutes(request, env, path, user) {
     assert(user.role === "admin" || row.department_id === null || row.department_id === user.department_id, "无权下载此表格", 403);
     const object = await env.FILES.get(row.r2_key);
     assert(object, "文件不存在", 404);
+    audit.action = "download_form"; audit.targets = "form:" + fileMatch[1];
     return fileResponse(object, row.filename, uploadType(row.filename, true)?.mime || "application/octet-stream");
   }
   return null;
@@ -675,18 +789,24 @@ function auditStatement(env, user, action, method, status, targets = null, polic
     .bind(user?.id ?? null, user?.role ?? null, action, method, status, targets, policyDecision, policyReason, ip);
 }
 
-async function archiveUsers(env, user, ids, role, finish) {
+async function archiveUsers(env, user, ids, role, finish, ip = null) {
   const marks = ids.map(() => "?").join(",");
   await env.DB.batch([
     env.DB.prepare("UPDATE users SET deleted_at=? WHERE deleted_at IS NULL AND role=? AND id IN (" + marks + ")").bind(iso(), role, ...ids),
     env.DB.prepare("DELETE FROM sessions WHERE user_id IN (" + marks + ")").bind(...ids),
     env.DB.prepare("UPDATE checks SET monitor_approved=1 WHERE review_status='待审阅' AND student_id IN (SELECT p.id FROM users p JOIN classes c ON c.id=p.class_id WHERE c.monitor_user_id IN (" + marks + "))").bind(...ids),
-    auditStatement(env, user, "archive_" + role, "POST", 200, ids.join(",")),
+    auditStatement(env, user, "archive_" + role, "POST", 200, ids.join(","), null, null, ip),
     ...(finish ? [finish] : [])
   ]);
 }
 
 async function managementRecords(request, env, path, user, audit = {}) {
+  if (path === "/api/my/operation-logs" && request.method === "GET") {
+    const before = new URL(request.url).searchParams.get("before");
+    const { results } = await env.DB.prepare("SELECT l.id,l.occurred_at,l.action,l.method,l.status,l.targets,COALESCE(NULLIF(u.name,''),u.username) AS actor_name FROM operation_logs l LEFT JOIN users u ON u.id=l.actor_id WHERE l.id<? AND l.actor_id=? ORDER BY l.id DESC LIMIT 51")
+      .bind(before ? id(before) : Number.MAX_SAFE_INTEGER, user.id).all();
+    return json({ ok: true, logs: results.slice(0, 50), next: results.length > 50 ? results[49].id : null });
+  }
   if (path === "/api/admin/watermark/lookup" && request.method === "POST") {
     audit.action = "watermark_lookup";
     assert(user.role === "admin", "仅管理员可核验水印", 403);
@@ -697,11 +817,12 @@ async function managementRecords(request, env, path, user, audit = {}) {
     assert(userId, "水印编号格式无效");
     const target = await env.DB.prepare("SELECT u.id,u.username,COALESCE(NULLIF(u.name,''),p.name) AS name,p.major,m.name AS major_name FROM users u LEFT JOIN profiles p ON p.user_id=u.id LEFT JOIN classes cl ON cl.id=u.class_id LEFT JOIN majors m ON m.id=COALESCE(u.major_id,cl.major_id) WHERE u.id=?").bind(userId).first();
     assert(target, "编号无效或账号已不存在", 404);
-    const identity = await watermarkIdentity(target, env.AUTH_PEPPER);
+    const identity = await watermarkIdentity(target, watermarkSecret(env));
     assert(equal(identity.code, code), "水印签名无效", 400);
     return json({ ok: true, identity, username: target.username });
   }
   if (!["/api/admin/operation-logs", "/api/admin/recycle", "/api/admin/recycle/restore"].includes(path)) return null;
+  assert(isStaff(user), "仅工作人员可查看", 403);
   if (path === "/api/admin/operation-logs" && request.method === "GET") {
     const before = new URL(request.url).searchParams.get("before");
     const scope = user.role === "admin" ? "" : " AND l.actor_id=?";
@@ -709,7 +830,6 @@ async function managementRecords(request, env, path, user, audit = {}) {
       scope + " ORDER BY l.id DESC LIMIT 51").bind(before ? id(before) : Number.MAX_SAFE_INTEGER, ...(scope ? [user.id] : [])).all();
     return json({ ok: true, logs: results.slice(0, 50), next: results.length > 50 ? results[49].id : null });
   }
-  assert(isStaff(user), "仅工作人员可查看", 403);
   const scope = user.role === "admin" ? "" : " AND u.role='student' AND cl.major_id IN (SELECT id FROM majors WHERE grade_id=?)";
   const args = scope ? [user.grade_id] : [];
   if (path === "/api/admin/recycle" && request.method === "GET") {
@@ -724,14 +844,14 @@ async function managementRecords(request, env, path, user, audit = {}) {
     assert(account, "找不到可恢复的账号", 404);
     await env.DB.batch([
       env.DB.prepare("UPDATE users SET deleted_at=NULL WHERE id=? AND deleted_at IS NOT NULL").bind(accountId),
-      auditStatement(env, user, "restore_account", "POST", 200, String(accountId))
+      auditStatement(env, user, "restore_account", "POST", 200, String(accountId), null, null, trustedIp(request))
     ]);
     return json({ ok: true });
   }
   return null;
 }
 
-async function deleteCounselors(env, user, data, expectedIds = null) {
+async function deleteCounselors(env, user, data, expectedIds = null, ip = null) {
   assert(user.role === "admin", "仅管理员可删除辅导员", 403);
   const usernames = Array.isArray(data.usernames) ? data.usernames.map(value => clean(value, 40)).filter(Boolean) : [];
   assert(usernames.length >= 1 && usernames.length <= 50, "请输入 1 至 50 个用户名");
@@ -740,7 +860,7 @@ async function deleteCounselors(env, user, data, expectedIds = null) {
   assert(rows.results.length === usernames.length, "部分辅导员用户名不存在", 404);
   const ids = rows.results.map(row => row.id);
   if (expectedIds) assert(ids.every(value => expectedIds.includes(value)), "辅导员账号已变更，请重新核对名单", 409);
-  await archiveUsers(env, user, ids, "counselor");
+  await archiveUsers(env, user, ids, "counselor", null, ip);
   return json({ ok: true, count: ids.length });
 }
 
@@ -765,10 +885,10 @@ async function advanceStudents(env, user, data, approved = null, finish = null) 
   return json({ ok: true, count: updates.length });
 }
 
-async function deleteStudents(env, user, data, finish = null) {
+async function deleteStudents(env, user, data, finish = null, ip = null) {
   const ids = selectedIds(data.studentIds);
   await Promise.all(ids.map(studentId => targetStudent(env, user, studentId)));
-  await archiveUsers(env, user, ids, "student", finish);
+  await archiveUsers(env, user, ids, "student", finish, ip);
   return json({ ok: true, count: ids.length });
 }
 
@@ -868,6 +988,58 @@ async function createInvites(env, user, data, finish = null) {
   return json({ ok: true, codes, code: codes[0], expiresInDays: 7 }, 201);
 }
 
+// 按「班级 > 专业 > 年级 > 全校」解析并校验截止时间适用范围，确保辅导员只能操作管辖年级内的对象。
+async function resolveDeadlineScope(env, user, data = {}) {
+  let scopeType = clean(data.scopeType, 20);
+  let rawScopeId = data.scopeId;
+  if (!scopeType) {
+    if (data.classId !== undefined && data.classId !== "" && data.classId !== null) { scopeType = "class"; rawScopeId = data.classId; }
+    else if (data.majorId !== undefined && data.majorId !== "" && data.majorId !== null) { scopeType = "major"; rawScopeId = data.majorId; }
+    else if (data.gradeId !== undefined && data.gradeId !== "" && data.gradeId !== null) { scopeType = "grade"; rawScopeId = data.gradeId; }
+    else if (data.all === true) { scopeType = user.role === "admin" ? "all" : "grade"; rawScopeId = user.role === "admin" ? 0 : user.grade_id; }
+    else { scopeType = user.role === "admin" ? "all" : "grade"; rawScopeId = user.role === "admin" ? 0 : user.grade_id; }
+  }
+  assert(["all", "grade", "major", "class"].includes(scopeType), "截止时间适用范围无效");
+  if (scopeType === "all") {
+    assert(user.role === "admin", "仅管理员可设置全校截止时间，辅导员请选择本年级、专业或班级", 403);
+    return { scopeType: "all", scopeId: 0, label: "全校" };
+  }
+  if (scopeType === "grade") {
+    const gradeId = id(rawScopeId);
+    assert(user.role === "admin" || gradeId === user.grade_id, "无权为其他年级设置截止时间", 403);
+    const grade = await env.DB.prepare("SELECT id,name FROM grades WHERE id=?").bind(gradeId).first();
+    assert(grade, "年级不存在", 404);
+    return { scopeType: "grade", scopeId: grade.id, label: grade.name + "（全年级）" };
+  }
+  if (scopeType === "major") {
+    const majorId = id(rawScopeId);
+    const major = await env.DB.prepare("SELECT id,name,grade_id FROM majors WHERE id=?").bind(majorId).first();
+    assert(major, "专业不存在", 404);
+    assert(user.role === "admin" || major.grade_id === user.grade_id, "无权为其他年级专业设置截止时间", 403);
+    return { scopeType: "major", scopeId: major.id, label: major.name + "（全专业）" };
+  }
+  const classId = id(rawScopeId);
+  const cls = await env.DB.prepare("SELECT c.id,c.name,m.grade_id FROM classes c LEFT JOIN majors m ON m.id=c.major_id WHERE c.id=?").bind(classId).first();
+  assert(cls, "班级不存在", 404);
+  assert(user.role === "admin" || cls.grade_id === user.grade_id, "无权为其他年级班级设置截止时间", 403);
+  return { scopeType: "class", scopeId: cls.id, label: cls.name };
+}
+
+async function saveScopedDeadline(env, user, materialId, scope, deadline, finish = null) {
+  const statements = [];
+  if (deadline) {
+    statements.push(env.DB.prepare("INSERT INTO material_deadlines(material_id,scope_type,scope_id,deadline,updated_by,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(material_id,scope_type,scope_id) DO UPDATE SET deadline=excluded.deadline,updated_by=excluded.updated_by,updated_at=excluded.updated_at")
+      .bind(materialId, scope.scopeType, scope.scopeId, deadline, user.id, iso()));
+    if (scope.scopeType === "all") statements.push(env.DB.prepare("UPDATE materials SET deadline=? WHERE id=?").bind(deadline, materialId));
+  } else {
+    statements.push(env.DB.prepare("DELETE FROM material_deadlines WHERE material_id=? AND scope_type=? AND scope_id=?")
+      .bind(materialId, scope.scopeType, scope.scopeId));
+    if (scope.scopeType === "all") statements.push(env.DB.prepare("UPDATE materials SET deadline=NULL WHERE id=?").bind(materialId));
+  }
+  if (finish) statements.push(finish);
+  await env.DB.batch(statements);
+}
+
 export async function adminRoutes(request, env, path, user, audit = {}) {
   if (!path.startsWith("/api/admin/")) return null;
   assert(isStaff(user), "需要辅导员或管理员权限", 403);
@@ -877,15 +1049,12 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
     assert(materialId, "请选择材料");
     const material = await env.DB.prepare("SELECT id,name FROM materials WHERE id=?").bind(materialId).first();
     assert(material, "材料不存在", 404);
-    if (deadline) {
-      assert(/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(deadline), "截止时间格式无效，请用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM");
-      await env.DB.prepare("UPDATE materials SET deadline=? WHERE id=?").bind(deadline, materialId).run();
-    } else {
-      await env.DB.prepare("UPDATE materials SET deadline=NULL WHERE id=?").bind(materialId).run();
-    }
+    if (deadline) assert(/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(deadline), "截止时间格式无效，请用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM");
+    const scope = await resolveDeadlineScope(env, user, data);
+    await saveScopedDeadline(env, user, materialId, scope, deadline);
     audit.action = "set_deadline";
-    audit.targets = material.name;
-    return json({ ok: true, message: deadline ? "已设置「" + material.name + "」的截止时间。" : "已清除「" + material.name + "」的截止时间。" });
+    audit.targets = material.name + " [" + scope.label + "]";
+    return json({ ok: true, message: deadline ? "已为「" + scope.label + "」设置「" + material.name + "」的截止时间。" : "已清除「" + scope.label + "」的「" + material.name + "」截止时间。" });
   }
   if (path === "/api/admin/students/auto-register" && request.method === "POST") {
     requireSecret(env);
@@ -993,16 +1162,19 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
   }
   if (path === "/api/admin/students/bulk-advance" && request.method === "POST") {
     const data = await bodyJson(request);
+    audit.action = "bulk_advance";
     audit.targets = selectedIds(data.studentIds).join(",");
     return advanceStudents(env, user, data);
   }
   if (path === "/api/admin/students/bulk-delete" && request.method === "POST") {
-    return deleteStudents(env, user, await bodyJson(request));
+    return deleteStudents(env, user, await bodyJson(request), null, trustedIp(request));
   }
   if (path === "/api/admin/students" && request.method === "POST") {
     requireSecret(env);
+    audit.action = "create_student";
     const data = await bodyJson(request);
     const name = clean(data.name, 50), studentNo = clean(data.studentNo, 40);
+    audit.targets = studentNo;
     assert(/^[\p{Script=Han}·]{2,20}$/u.test(name), "姓名须为 2 至 20 个汉字或间隔号");
     assert(/^\d{6,20}$/.test(studentNo), "学号须为 6 至 20 位数字");
     const classId = id(data.classId);
@@ -1027,8 +1199,10 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/admin/counselors" && request.method === "POST") {
     requireSecret(env);
     assert(user.role === "admin", "仅管理员可添加辅导员", 403);
+    audit.action = "create_counselor";
     const data = await bodyJson(request);
     const name = clean(data.name, 50), username = clean(data.username, 40);
+    audit.targets = username;
     assert(/^[\p{Script=Han}·]{2,20}$/u.test(name), "姓名须为 2 至 20 个汉字或间隔号");
     assert(validName(username), "用户名只能包含字母、数字、点、横线或下划线，长度为 3 至 40 位");
     const gradeId = id(data.gradeId);
@@ -1042,13 +1216,15 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
     return json({ ok: true, name, username }, 201);
   }
   if (path === "/api/admin/counselors/auto-register" && request.method === "POST") {
+    audit.action = "create_counselor";
     return registerCounselors(env, user, await bodyJson(request));
   }
   if (path === "/api/admin/counselors/bulk-delete" && request.method === "POST") {
-    return deleteCounselors(env, user, await bodyJson(request));
+    return deleteCounselors(env, user, await bodyJson(request), null, trustedIp(request));
   }
   if (path === "/api/admin/checks/bulk-review" && request.method === "POST") {
     const data = await bodyJson(request);
+    audit.action = "bulk_review";
     audit.targets = selectedIds(data.checkIds).join(",");
     return reviewChecks(env, user, data);
   }
@@ -1071,14 +1247,17 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
     return createClass(env, user, await bodyJson(request));
   }
   if (path === "/api/admin/classes/monitor" && request.method === "POST") {
+    audit.action = "set_monitor";
     return setMonitor(env, user, await bodyJson(request));
   }
   if (path === "/api/admin/invites" && request.method === "POST") {
+    audit.action = "create_invites";
     return createInvites(env, user, await bodyJson(request));
   }
   const studentMatch = /^\/api\/admin\/students\/(\d+)$/.exec(path);
   const profileMatch = /^\/api\/admin\/students\/(\d+)\/profile$/.exec(path);
   if (profileMatch && request.method === "POST") {
+    audit.action = "update_student_profile"; audit.targets = profileMatch[1];
     const student = await targetStudent(env, user, profileMatch[1]);
     const data = await bodyJson(request);
     const classId = id(data.classId);
@@ -1093,6 +1272,7 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
     return json({ ok: true });
   }
   if (studentMatch && request.method === "POST") {
+    audit.action = "update_student_node"; audit.targets = studentMatch[1];
     const student = await targetStudent(env, user, studentMatch[1]);
     const data = await bodyJson(request), nodeSlug = clean(data.nodeSlug, 80);
     const node = await env.DB.prepare("SELECT slug,stage_slug FROM nodes WHERE slug=?").bind(nodeSlug).first();
@@ -1103,6 +1283,7 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
   }
   const materialMatch = /^\/api\/admin\/students\/(\d+)\/materials\/(\d+)$/.exec(path);
   if (materialMatch && request.method === "POST") {
+    audit.action = "update_student_material"; audit.targets = materialMatch[1] + ":" + materialMatch[2];
     const student = await targetStudent(env, user, materialMatch[1]);
     const materialId = id(materialMatch[2]), data = await bodyJson(request), status = clean(data.status, 10);
     assert(["未交", "已交", "已通过"].includes(status), "状态无效");
@@ -1131,6 +1312,7 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
         assert(students.length, "所选范围内没有你负责年级的学生");
       }
     }
+    audit.action = "send_notifications";
     audit.targets = students.length > 1 ? students.length + " 名学生" : String(students[0].id);
     await env.DB.batch(students.map(student => env.DB.prepare("INSERT INTO notifications(student_id,kind,title,content) VALUES(?,'lesson',?,?)").bind(student.id, title, content)));
     return json({ ok: true, count: students.length }, 201);
@@ -1204,13 +1386,13 @@ async function officeAudience(env, user, action, limit) {
     clauses.join(" AND ") + " ORDER BY p.student_no LIMIT ?").bind(...args, limit + 1).all()).results;
 }
 
-async function executeOfficeTask(env, user, plan, planId) {
+async function executeOfficeTask(env, user, plan, planId, ip = null) {
   const count = plan.studentIds?.length ?? plan.checkIds?.length ?? plan.count ?? 1;
   const finish = env.DB.prepare("UPDATE office_plans SET status='done',result_json=? WHERE id=?")
     .bind(JSON.stringify({ count }), planId);
   switch (plan.type) {
     case "delete_students": {
-      await deleteStudents(env, user, plan, finish);
+      await deleteStudents(env, user, plan, finish, ip);
       return { count, message: "已将 " + count + " 名学生移入回收站。" };
     }
     case "send_notifications": {
@@ -1252,10 +1434,11 @@ async function executeOfficeTask(env, user, plan, planId) {
       await setMonitor(env, user, plan);
       await finish.run();
       return { count, message: "已设置学生管理员。" };
-    case "set_deadline":
-      await env.DB.prepare("UPDATE materials SET deadline=? WHERE id=?").bind(plan.deadline, plan.materialId).run();
-      await finish.run();
-      return { count, message: "已设置材料截止时间。" };
+    case "set_deadline": {
+      const scope = await resolveDeadlineScope(env, user, plan);
+      await saveScopedDeadline(env, user, plan.materialId, scope, plan.deadline, finish);
+      return { count, message: plan.deadline ? "已为「" + scope.label + "」设置材料截止时间。" : "已清除「" + scope.label + "」的材料截止时间。" };
+    }
   }
 }
 
@@ -1287,8 +1470,14 @@ async function normalizeOfficeAction(env, user, action, files) {
     const material = await env.DB.prepare("SELECT id,name FROM materials WHERE id=?").bind(id(action.materialId)).first();
     assert(material, "材料不存在", 404);
     const deadline = clean(action.deadline, 40);
-    assert(/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(deadline), "截止时间格式无效，请用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM");
-    return { type, materialId: material.id, deadline, preview: "将设置「" + material.name + "」的截止时间为 " + deadline + "。" };
+    if (deadline) assert(/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(deadline), "截止时间格式无效，请用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM");
+    const scope = await resolveDeadlineScope(env, user, action);
+    return {
+      type, materialId: material.id, deadline, scopeType: scope.scopeType, scopeId: scope.scopeId,
+      preview: deadline
+        ? "将为「" + scope.label + "」设置「" + material.name + "」的截止时间为 " + deadline + "。"
+        : "将清除「" + scope.label + "」的「" + material.name + "」截止时间。"
+    };
   }
   if (["delete_students", "send_notifications", "advance_students", "list_students"].includes(type)) {
     const limit = ["send_notifications", "advance_students"].includes(type) ? 500 : 20;
@@ -1466,13 +1655,13 @@ async function normalizeOfficeAction(env, user, action, files) {
 }
 
 async function saveOfficePlan(env, user, action) {
-  requireSecret(env);
+  const secret = jitSecret(env);
   const planId = randomHex(16);
   const payloadJson = JSON.stringify(action);
   const expiresAt = new Date(Date.now() + 15 * 60000).toISOString();
   await env.DB.prepare("INSERT INTO office_plans(id,user_id,action_type,payload_json,expires_at,jit_version) VALUES(?,?,?,?,?,1)")
     .bind(planId, user.id, action.type, payloadJson, expiresAt).run();
-  const jitToken = await hmac(env.AUTH_PEPPER, "office-jit:v1:" + user.id + ":" + planId + ":" + action.type + ":" + await sha256(payloadJson) + ":" + expiresAt);
+  const jitToken = await hmac(secret, "office-jit:v1:" + user.id + ":" + planId + ":" + action.type + ":" + await sha256(payloadJson) + ":" + expiresAt);
   return { id: planId, type: action.type, preview: action.preview, expiresInMinutes: 15, jitToken };
 }
 
@@ -1498,9 +1687,14 @@ export async function inspectStudentRoster(env, rows) {
   });
 }
 
+function officeAgentEnabled(env) {
+  return String(env.OFFICE_AGENT_ENABLED ?? "true").trim().toLowerCase() !== "false";
+}
+
 export async function officeRoutes(request, env, path, user, audit = {}) {
   if (!path.startsWith("/api/office/")) return null;
   enforceAgentPolicy(user, "office.agent", audit);
+  assert(officeAgentEnabled(env), "办公助理已暂时关闭", 403);
   if (path === "/api/office/roster-preview" && request.method === "POST") {
     enforceAgentPolicy(user, "office.tool", audit, "register_students");
     const data = await bodyJson(request);
@@ -1527,6 +1721,7 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
     }
     assert(env.DEEPSEEK_API_KEY, "办公助理尚未配置 AI 服务", 503);
     assert(files.length <= 10, "一次最多上传 10 个文件");
+    await enforceUserAiQuota(env, user);
     const catalog = {
       stages: (await env.DB.prepare("SELECT slug,name FROM stages ORDER BY position").all()).results,
       materials: (await env.DB.prepare("SELECT id,name,stage_slug FROM materials ORDER BY id").all()).results,
@@ -1568,8 +1763,8 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
     if (row) {
       enforceAgentPolicy(user, "office.tool", audit, row.action_type || JSON.parse(row.payload_json).type);
       if (row.jit_version === 1) {
-        requireSecret(env);
-        const expected = await hmac(env.AUTH_PEPPER, "office-jit:v1:" + user.id + ":" + planId + ":" + row.action_type + ":" + await sha256(row.payload_json) + ":" + row.expires_at);
+        const secret = jitSecret(env);
+        const expected = await hmac(secret, "office-jit:v1:" + user.id + ":" + planId + ":" + row.action_type + ":" + await sha256(row.payload_json) + ":" + row.expires_at);
         const received = clean(multipart ? data.get("jitToken") : data.jitToken, 64);
         assert(validHex(received, 64) && equal(received, expected), "本次授权无效，请重新预览并确认", 403);
       }
@@ -1582,17 +1777,19 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
     const locked = await env.DB.prepare("UPDATE office_plans SET status='running' WHERE id=? AND user_id=? AND status='pending'").bind(planId, user.id).run();
     assert(locked.meta.changes === 1, "操作已在执行中", 409);
     const plan = JSON.parse(row.payload_json);
+    audit.action = "office_execute";
     audit.targets = plan.type + " plan:" + planId;
+    const clientIp = trustedIp(request);
     try {
-      if (["delete_students", "send_notifications", "advance_students", "review_materials", "create_invites", "create_department", "create_grade", "create_major", "create_class", "set_monitor"].includes(plan.type)) {
-        return json({ ok: true, ...await executeOfficeTask(env, user, plan, planId) });
+      if (["delete_students", "send_notifications", "advance_students", "review_materials", "create_invites", "create_department", "create_grade", "create_major", "create_class", "set_monitor", "set_deadline"].includes(plan.type)) {
+        return json({ ok: true, ...await executeOfficeTask(env, user, plan, planId, clientIp) });
       }
       let result;
       if (plan.type === "register_counselors") {
         const { count } = await (await registerCounselors(env, user, plan)).json();
         result = { count, message: "已注册 " + count + " 名辅导员。初始密码为 cauc+用户名，首次登录须修改。" };
       } else if (plan.type === "delete_counselors") {
-        const { count } = await (await deleteCounselors(env, user, plan, plan.ids)).json();
+        const { count } = await (await deleteCounselors(env, user, plan, plan.ids, clientIp)).json();
         result = { count, message: "已将 " + count + " 名辅导员移入回收站。" };
       } else if (plan.type === "register_students") {
         requireSecret(env);
@@ -1687,8 +1884,14 @@ function assertSameOrigin(request) {
   assert(origin && origin === new URL(request.url).origin, "请求来源无效", 403);
 }
 const AGENT_MAX_ACTIONS = 6;
+const AGENT_USER_HOURLY_LIMIT = 24;
 async function countConversationActions(env, userId, conversationId) {
   const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM student_agent_actions WHERE conversation_id=? AND user_id=?").bind(conversationId, userId).first();
+  return row?.n ?? 0;
+}
+async function countHourlyUserActions(env, userId) {
+  const since = new Date(Date.now() - 3600000).toISOString().slice(0, 19).replace("T", " ");
+  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM student_agent_actions WHERE user_id=? AND created_at>=?").bind(userId, since).first();
   return row?.n ?? 0;
 }
 async function recordConversationAction(env, userId, conversationId, type) {
@@ -1742,7 +1945,7 @@ export async function agentRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/agent/plan" && request.method === "POST") {
     if (!agentActionsEnabled(env)) return json({ ok: true, deferred: true, answer: null, action: null, plan: null });
     const data = await bodyJson(request);
-    const question = clean(data.question, 500), documentText = clean(data.documentText, 25000);
+    const question = clean(data.question, 500), documentText = redactSensitivePii(clean(data.documentText, 25000));
     const files = Array.isArray(data.files) ? data.files.slice(0, 11).map(item => ({ name: clean(item?.name, 150), ref: /^[a-f0-9]{32}$/.test(String(item?.ref ?? "")) ? String(item.ref) : "" })) : [];
     const history = Array.isArray(data.history) ? data.history.slice(-6) : [];
     const conversationId = clean(data.conversationId, 64) || randomHex(16);
@@ -1762,6 +1965,11 @@ export async function agentRoutes(request, env, path, user, audit = {}) {
       audit.action = "agent_reject"; audit.targets = "action_limit";
       return json({ ok: true, answer: "本次对话的站内操作已达上限（" + AGENT_MAX_ACTIONS + " 次），请开启新对话继续，或直接在页面操作。", action: null, plan: null });
     }
+    if (await countHourlyUserActions(env, user.id) >= AGENT_USER_HOURLY_LIMIT) {
+      audit.action = "agent_reject"; audit.targets = "hourly_action_limit";
+      return json({ ok: true, answer: "本小时内站内操作次数已达上限，请稍后再试或直接在页面操作。", action: null, plan: null });
+    }
+    await enforceUserAiQuota(env, user);
     const sections = { profile: await readSection(env, user, "profile"), materials: await readSection(env, user, "materials") };
     const references = retrieve(question).filter(item => item.similarity >= mentorConfig(env).similarityThreshold).slice(0, 3);
     const raw = await deepSeekContent(env, { model: "deepseek-flash", messages: studentActionMessages(question, { documentText, files, history, references, sections }), response_format: { type: "json_object" }, reasoning_effort: "none", stream: false, max_tokens: 900, temperature: 0.1 });
@@ -1883,6 +2091,9 @@ async function scheduled(env) {
     .bind(today).run();
   await env.DB.prepare("DELETE FROM sessions WHERE expires_at<?").bind(iso()).run();
   await env.DB.prepare("DELETE FROM login_attempts WHERE reset_at<?").bind(iso()).run();
+  // 清理过期按天 IP 访客限额记录，防止 guest_usage 表持续膨胀。
+  const keepSince = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(Date.now() - 2 * 86400000));
+  await env.DB.prepare("DELETE FROM guest_usage WHERE day<>'lifetime' AND day<?").bind(keepSince).run();
   await cleanupAgentArtifacts(env);
 }
 
@@ -1904,11 +2115,11 @@ async function handleRequest(request, env, audit) {
     try {
       const user = await currentUser(request, env);
       audit.user = user;
-      let response = await authRoutes(request, env, path, audit);
+      let response = await authRoutes(request, env, path, audit, user);
       if (response) return secured(response);
       const guestMentor = !user && (path === "/api/mentor" || path === "/api/mentor/chat" || path === "/api/mentor/retrieve");
       if (!guestMentor) assert(user, "请先登录", 401);
-      if (path === "/api/change-password" && request.method === "POST") return secured(await changePassword(request, env, user));
+      if (path === "/api/change-password" && request.method === "POST") return secured(await changePassword(request, env, user, audit));
       if (user?.must_change_password && path !== "/api/me") throw new HttpError(403, "首次登录请先修改初始密码");
       if (guestMentor && request.method === "POST" && ["/api/mentor/chat", "/api/mentor/retrieve"].includes(path)) {
         return secured(await withGuestQuota(request, env, () => mentorRoutes(request, env, path, null, audit)));
@@ -1925,7 +2136,7 @@ async function handleRequest(request, env, audit) {
         || await mentorRoutes(request, env, path, user, audit)
         || await studentRoutes(request, env, path, user)
         || await checkRoutes(request, env, path, user, audit)
-        || await formRoutes(request, env, path, user)
+        || await formRoutes(request, env, path, user, audit)
         || await adminRoutes(request, env, path, user, audit);
       return secured(response || json(isAssistantPath(path) ? mentorErrorPayload(null, 404) : { ok: false, error: "接口不存在" }, 404));
     } catch (error) {
@@ -1944,10 +2155,16 @@ export default {
     const path = new URL(request.url).pathname;
     const audit = {};
     const response = await handleRequest(request, env, audit);
-    if (ctx && path.startsWith("/api/") && audit.action) {
-      const ip = clean(request.headers.get("X-Forwarded-For")?.split(",")[0] || request.headers.get("CF-Connecting-IP") || "", 64) || null;
-      ctx.waitUntil(Promise.resolve().then(() => auditStatement(env, audit.user, audit.action, request.method, response.status, audit.targets, audit.policyDecision, audit.policyReason, ip).run())
-        .catch(error => console.error("audit write failed", error?.name)));
+    if (ctx && path.startsWith("/api/")) {
+      // 对已登录用户的全部写操作和 403 越权尝试默认兜底留痕；未登录 401 扫描不写入业务审计表以免刷爆。
+      if (!audit.action && audit.user && (!["GET", "HEAD", "OPTIONS"].includes(request.method) || response.status === 403)) {
+        audit.action = request.method + " " + path;
+      }
+      if (audit.action) {
+        const ip = trustedIp(request);
+        ctx.waitUntil(Promise.resolve().then(() => auditStatement(env, audit.user, audit.action, request.method, response.status, audit.targets, audit.policyDecision, audit.policyReason, ip).run())
+          .catch(error => console.error("audit write failed", error?.name)));
+      }
     }
     return response;
   },

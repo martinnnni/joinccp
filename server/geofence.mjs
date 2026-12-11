@@ -45,7 +45,7 @@ export function compileMainlandRanges(data) {
     return false;
   };
 }
-export function loadMainlandGate(path = new URL("./geo/cn-ranges.json", import.meta.url)) {
+export function loadMainlandGate(path = new URL("./geo/cn-ranges.json", import.meta.url), allowIps = process.env.GEOFENCE_ALLOW_IPS) {
   let matches;
   try { matches = compileMainlandRanges(JSON.parse(readFileSync(path, "utf8"))); }
   catch (error) {
@@ -54,7 +54,11 @@ export function loadMainlandGate(path = new URL("./geo/cn-ranges.json", import.m
   }
   // Local-only maintenance remains possible. Public proxy headers are overwritten
   // by Caddy, so Internet requests cannot claim to be loopback clients.
-  const exceptions = regionAllowedIps.map(addressNumber);
+  // 优先读取环境变量 GEOFENCE_ALLOW_IPS，未设置时兼容已有例外配置。
+  const configured = allowIps === undefined
+    ? regionAllowedIps
+    : String(allowIps).split(",").map(item => item.trim()).filter(Boolean);
+  const exceptions = configured.map(addressNumber).filter(Boolean);
   return address => {
     if (["127.0.0.1", "::1"].includes(address)) return true;
     const parsed = addressNumber(address);
