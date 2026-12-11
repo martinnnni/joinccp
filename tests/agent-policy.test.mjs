@@ -48,21 +48,26 @@ test("guest personal query is stopped before model or personal database access",
   } finally { globalThis.fetch = oldFetch; }
 });
 
-test("guest can still ask a public question through the mentor chat via local KB without calling paid LLM", async () => {
+test("guest public chat uses the model without accessing personal records", async () => {
   const oldFetch = globalThis.fetch;
   let modelCalls = 0;
-  globalThis.fetch = async () => { modelCalls++; throw Error("guest chat must not call external LLM"); };
+  globalThis.fetch = async (url, options) => {
+    modelCalls++;
+    const payload = JSON.parse(options.body);
+    return Response.json({ choices: [{ message: { content: payload.response_format
+      ? JSON.stringify({ intent: "business", reason: "公开材料问题" }) : "先写入党动机，再结合个人实际展开。" } }] });
+  };
   const env = { DEEPSEEK_API_KEY: "test", DB: {
-    prepare() { return { bind() { return this; }, async first() { return null; }, async run() { return { meta: { changes: 1 } }; } }; },
+    prepare(sql) { assert.doesNotMatch(sql, /material_records|profiles|FROM nodes/); return { bind() { return this; }, async first() { return null; }, async run() { return { meta: { changes: 1 } }; } }; },
     async batch() { return []; }
   } };
   const request = new Request("https://example.test/api/mentor/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question: "入党申请书怎么写？" }) });
   try {
     const result = await (await mentorRoutes(request, env, "/api/mentor/chat", null)).json();
-    assert.equal(result.route, "guest_kb");
+    assert.equal(result.route, "business");
     assert.ok(result.sources.length > 0);
-    assert.match(result.answer, /站内公开资料检索结果/);
-    assert.equal(modelCalls, 0);
+    assert.match(result.answer, /先写入党动机/);
+    assert.equal(modelCalls, 2);
   } finally { globalThis.fetch = oldFetch; }
 });
 

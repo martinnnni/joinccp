@@ -367,15 +367,6 @@ async function enforceUserAiQuota(env, user) {
     if (error instanceof HttpError) throw error;
   }
 }
-function guestKnowledgeAnswer(question, matches) {
-  if (!matches.length) {
-    return "当前未登录，仅支持站内培养流程与材料知识库检索；未检索到直接匹配条目。请登录后使用完整成长导师问答与个人档案查询。";
-  }
-  const summary = matches.slice(0, 3).map((item, idx) =>
-    `【${idx + 1}】${item.title} · ${item.section}\n${item.text.slice(0, 260).trim()}${item.text.length > 260 ? "…" : ""}`
-  ).join("\n\n");
-  return `以下为站内公开资料检索结果（未登录仅提供知识库检索，登录后可使用完整 AI 成长导师）：\n\n${summary}`;
-}
 async function logMentorQuestion(env, user, question, decision) {
   try {
     await env.DB.prepare("INSERT INTO mentor_question_logs(user_id,question,intent,top_similarity,outcome) VALUES(?,?,?,?,?)")
@@ -471,14 +462,6 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
           : "你是" + (user.name || user.username) + "，用户名 " + user.username + "，角色：" + roleName + (user.role === "counselor" ? "，" + (user.major_name || "专业未填") : "") + "。";
       }
       return json({ ok: true, answer, sources: [], route: "identity", intent: "business" });
-    }
-    // 未登录访客仅走零成本本地知识库检索，不触发外部付费 LLM 调用。
-    if (!user) {
-      const matches = retrieve(question, { previousQuestion });
-      const sources = publicSources(matches);
-      const topSimilarity = matches.length ? Math.max(...matches.map(item => item.similarity)) : null;
-      await logMentorQuestion(env, null, question, { intent: "business", outcome: matches.length ? "answered" : "refused", topSimilarity });
-      return json({ ok: true, answer: guestKnowledgeAnswer(question, matches), sources, route: "guest_kb", intent: "business" });
     }
     if (!enabled) throw mentorFailure("M-100");
     await enforceUserAiQuota(env, user);

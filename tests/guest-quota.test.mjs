@@ -75,25 +75,34 @@ test("真实访客路由可问公开时间，但不能调用学生/办公任务�
     assert.deepEqual(await denied.json(),{ok:false,error:"错误代码 M-109。请将错误代码报告给辅导员和支持团队",code:"M-109"});
   }
 });
-test("未登录访客仅走本地知识库检索，不触发外部 LLM；同 IP 换 Cookie 受每日 IP 限额约束", async t => {
+test("未登录访客限额内调用 DeepSeek；超出 IP 日限额不调用模型", async t => {
   const env = { ...fixture(t), DEEPSEEK_API_KEY: "test-key", GUEST_IP_DAILY_LIMIT: "12" };
   let externalCalls = 0;
   const previous = globalThis.fetch;
-  globalThis.fetch = async () => { externalCalls++; throw Error("guest must not invoke external LLM"); };
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "https://api.deepseek.com/chat/completions");
+    assert.equal(options.headers.authorization, "Bearer test-key");
+    externalCalls++;
+    const payload = JSON.parse(options.body);
+    return Response.json({ choices: [{ message: { content: payload.response_format
+      ? JSON.stringify({ intent: "business", reason: "材料写作" }) : "可以先梳理入党动机，再结合自身学习生活展开。" } }] });
+  };
   t.after(() => { globalThis.fetch = previous; });
   const response = await worker.fetch(request(undefined, device, "入党申请书怎么写？"), env);
   const body = await response.json();
   assert.equal(response.status, 200);
-  assert.equal(body.route, "guest_kb");
-  assert.equal(externalCalls, 0);
+  assert.ok(["business", "advisory"].includes(body.route));
+  assert.match(body.answer, /先梳理入党动机/);
+  assert.equal(externalCalls, 2);
   assert.equal(env.database.prepare("SELECT count FROM guest_usage WHERE device_key=?").get(key).count, 1);
   // 同 IP 切换不同 Cookie，达到 IP 日上限后被拦截。
   for (let i = 0; i < 11; i++) {
     const r = await withGuestQuota(request(undefined, i.toString(16).padStart(32, "c")), env, success);
     assert.equal((await r.json()).limitExceeded, undefined);
   }
-  const blocked = await withGuestQuota(request(undefined, "f".repeat(32)), env, () => { throw Error("不得放行"); });
+  const blocked = await worker.fetch(request(undefined, "f".repeat(32), "入党申请书怎么写？"), env);
   assert.equal((await blocked.json()).limitExceeded, true);
+  assert.equal(externalCalls, 2);
 });
 test("两类助手及未知异常共用代码格式，不拼接异常详情", () => {
   assert.equal(mentorErrorText({code:"M-102",message:"余额不足 secret"}),"错误代码 M-102。请将错误代码报告给辅导员和支持团队");
