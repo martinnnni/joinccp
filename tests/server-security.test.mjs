@@ -6,7 +6,9 @@ test("only accepts syntactically valid trusted proxy addresses", () => {
   assert.equal(normalizeIp("::ffff:192.0.2.4"), "192.0.2.4");
   assert.equal(normalizeIp("not-an-ip"), "local");
   assert.equal(trustedClientIp(new Headers({ "x-real-ip": "198.51.100.8" }), "127.0.0.1"), "198.51.100.8");
-  assert.equal(trustedClientIp(new Headers({ "x-real-ip": "spoofed" }), "::ffff:127.0.0.1"), "127.0.0.1");
+  assert.equal(trustedClientIp(new Headers({ "x-real-ip": "spoofed" }), "::ffff:127.0.0.1"), "local");
+  assert.equal(trustedClientIp(new Headers({ "x-real-ip": "114.114.114.114" }), "8.8.8.8"), "8.8.8.8");
+  assert.equal(trustedClientIp(new Headers(), "127.0.0.1"), "127.0.0.1");
 });
 
 test("host allowlist ignores ports but rejects malformed host values", () => {

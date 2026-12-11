@@ -4,11 +4,13 @@ import worker from "../worker.js";
 import { isAssistantPath, mentorErrorPayload } from "../mentor-errors.js";
 import { createRuntime } from "./runtime.mjs";
 import { FixedWindowLimiter, allowedHosts, requestClass, trustedClientIp, validHost } from "./security.mjs";
+import { loadMainlandGate, regionBlockedResponse, regionDeniedAudit } from "./geofence.mjs";
 
 const { env, db } = createRuntime();
 const host = process.env.HOST || "127.0.0.1";
 const port = Number(process.env.PORT || 8787);
 const hosts = allowedHosts(process.env.ALLOWED_HOSTS);
+const mainlandAllowed = loadMainlandGate();
 const maximumBodyBytes = Number(process.env.MAX_BODY_BYTES || 36 * 1024 * 1024);
 const csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
 const rateLimits = {
@@ -48,17 +50,25 @@ const server = createServer(async (incoming, outgoing) => {
       outgoing.writeHead(421, { "content-type": "application/json; charset=utf-8", connection: "close" });
       return outgoing.end(JSON.stringify({ ok: false, error: "访问地址无效" }));
     }
-    const declaredLength = Number(incoming.headers["content-length"] || 0);
-    if (!Number.isFinite(declaredLength) || declaredLength < 0 || declaredLength > maximumBodyBytes) {
-      outgoing.writeHead(413, { "content-type": "application/json; charset=utf-8", connection: "close" });
-      return outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 413) : { ok: false, error: "请求内容过大" }));
-    }
     const headers = new Headers();
     for (const [name, value] of Object.entries(incoming.headers)) {
       if (Array.isArray(value)) value.forEach(item => headers.append(name, item));
       else if (value !== undefined) headers.set(name, value);
     }
     const clientIp = trustedClientIp(headers, incoming.socket.remoteAddress);
+    if (!mainlandAllowed(clientIp)) {
+      console.warn(JSON.stringify(regionDeniedAudit(clientIp, incoming.method || "GET", incoming.url || "/")));
+      const denied = regionBlockedResponse();
+      outgoing.writeHead(denied.status, Object.fromEntries(denied.headers));
+      outgoing.end(incoming.method === "HEAD" ? undefined : await denied.text());
+      incoming.resume();
+      return;
+    }
+    const declaredLength = Number(incoming.headers["content-length"] || 0);
+    if (!Number.isFinite(declaredLength) || declaredLength < 0 || declaredLength > maximumBodyBytes) {
+      outgoing.writeHead(413, { "content-type": "application/json; charset=utf-8", connection: "close" });
+      return outgoing.end(JSON.stringify(assistantRequest ? mentorErrorPayload(null, 413) : { ok: false, error: "请求内容过大" }));
+    }
     headers.set("cf-connecting-ip", clientIp);
     headers.set("x-real-ip", clientIp);
     const method = incoming.method || "GET";

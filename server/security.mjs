@@ -4,14 +4,18 @@ const firstHeader = value => String(value || "").split(",", 1)[0].trim();
 
 export function normalizeIp(value, fallback = "local") {
   let address = firstHeader(value);
-  if (address.startsWith("::ffff:")) address = address.slice(7);
+  if (address.startsWith("::ffff:") && isIP(address.slice(7)) === 4) address = address.slice(7);
   const zone = address.indexOf("%");
   if (zone !== -1) address = address.slice(0, zone);
   return isIP(address) ? address : fallback;
 }
 
 export function trustedClientIp(headers, socketAddress) {
-  return normalizeIp(headers.get("x-real-ip"), normalizeIp(socketAddress));
+  const peer = normalizeIp(socketAddress);
+  // Only the local reverse proxy may supply the client address.
+  if (!["127.0.0.1", "::1"].includes(peer)) return peer;
+  const forwarded = headers.get("x-real-ip");
+  return forwarded === null ? peer : normalizeIp(forwarded);
 }
 
 export function allowedHosts(value, defaults = ["cauc.pw", "localhost", "127.0.0.1"]) {
