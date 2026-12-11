@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 
 export const regionWarning = "行为已被记录。请使用中国大陆网络环境访问！";
 export const regionWarningEnglish = "This access attempt has been logged. Please access this site using a network in mainland China.";
+export const regionAllowedIps = ["103.85.24.220"];
 export function addressNumber(address) {
   const family = isIP(address);
   if (family === 4) return { family, value: address.split(".").reduce((n, part) => (n << 8n) + BigInt(part), 0n) };
@@ -53,7 +54,12 @@ export function loadMainlandGate(path = new URL("./geo/cn-ranges.json", import.m
   }
   // Local-only maintenance remains possible. Public proxy headers are overwritten
   // by Caddy, so Internet requests cannot claim to be loopback clients.
-  return address => ["127.0.0.1", "::1"].includes(address) || matches(address);
+  const exceptions = regionAllowedIps.map(addressNumber);
+  return address => {
+    if (["127.0.0.1", "::1"].includes(address)) return true;
+    const parsed = addressNumber(address);
+    return !!parsed && (exceptions.some(ip => ip.family === parsed.family && ip.value === parsed.value) || matches(address));
+  };
 }
 export function regionBlockedResponse() {
   return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>访问限制 / Access Restricted</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#fff7f7;color:#b42332;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}main{max-width:650px;width:100%;padding:clamp(28px,6vw,56px);background:white;border:1px solid #edb9bf;border-radius:16px;text-align:center;box-shadow:0 12px 40px -20px #9f203033}h1{margin:0;font-size:clamp(22px,4vw,28px);line-height:1.6;overflow-wrap:anywhere}p{margin:20px 0 0;color:#a12432;font-size:16px;line-height:1.8}a{color:inherit;text-underline-offset:3px}footer{margin-top:28px;font-size:11px;color:#88787c}</style></head><body><main role="alert"><h1>${regionWarning}</h1><p lang="en">${regionWarningEnglish}</p><footer>IP Geolocation by <a href="https://db-ip.com/" rel="noreferrer">DB-IP</a></footer></main></body></html>`, {

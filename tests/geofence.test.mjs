@@ -24,6 +24,13 @@ test("IPv6 缩写、IPv4 映射地址不能绕过地理检查", () => {
   assert.equal(matches("::ffff:114.114.114.114"),true);
   assert.equal(addressNumber("8.8.8.8,114.114.114.114"),null);
 });
+test("只放行指定 IP，不扩展到相邻地址或整个网段", () => {
+  const allowed=loadMainlandGate();
+  assert.equal(allowed("103.85.24.220"),true);
+  assert.equal(allowed("::ffff:103.85.24.220"),true);
+  assert.equal(allowed("103.85.24.219"),false);
+  assert.equal(allowed("103.85.24.221"),false);
+});
 test("IP 区间边界完整，损坏或乱序的数据库拒绝加载", () => {
   const rows=JSON.parse(readFileSync(new URL("../server/geo/cn-ranges.json",import.meta.url)));
   const matches=compileMainlandRanges(rows);
@@ -79,6 +86,9 @@ test("真实 HTTP 网关先拦截页面、资源和所有 API；地区请求头�
   const malformed=await fetch(base+"/",{headers:{"x-real-ip":"not-an-ip"}});assert.equal(malformed.status,403);
   assert.equal((await fetch(base+"/",{headers:{"x-real-ip":"114.114.114.114"}})).status,200);
   assert.equal((await fetch(base+"/api/config",{headers:{"x-real-ip":"2400:3200::1"}})).status,200);
+  assert.equal((await fetch(base+"/",{headers:{"x-real-ip":"103.85.24.220"}})).status,200);
+  const exemptGuest=await fetch(base+"/api/office/plan",{method:"POST",headers:{"x-real-ip":"103.85.24.220",origin:base,"content-type":"application/json"},body:"{}"});
+  assert.equal(exemptGuest.status,401);
   await new Promise(done=>setTimeout(done,50));
   const deniedRecords=logs.split("\n").filter(line=>line.startsWith('{"event":"mainland_access_denied"')).map(line=>JSON.parse(line));
   assert.equal(deniedRecords.length,8);

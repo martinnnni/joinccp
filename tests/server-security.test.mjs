@@ -8,6 +8,7 @@ test("only accepts syntactically valid trusted proxy addresses", () => {
   assert.equal(trustedClientIp(new Headers({ "x-real-ip": "198.51.100.8" }), "127.0.0.1"), "198.51.100.8");
   assert.equal(trustedClientIp(new Headers({ "x-real-ip": "spoofed" }), "::ffff:127.0.0.1"), "local");
   assert.equal(trustedClientIp(new Headers({ "x-real-ip": "114.114.114.114" }), "8.8.8.8"), "8.8.8.8");
+  assert.equal(trustedClientIp(new Headers({ "x-real-ip": "103.85.24.220" }), "8.8.8.8"), "8.8.8.8");
   assert.equal(trustedClientIp(new Headers(), "127.0.0.1"), "127.0.0.1");
 });
 

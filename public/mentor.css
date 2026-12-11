@@ -326,7 +326,7 @@
 .mentor-source { padding: 11px 0; border-top: 1px solid #f5eff0; font-size: 12px; }
 .mentor-source strong { display: block; margin-bottom: 4px; }
 .mentor-source p { margin: 0; color: var(--mentor-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-.office-agent .mentor-message { white-space: pre-wrap; }
+.office-agent .mentor-row.assistant .mentor-message { white-space: normal; }
 .office-agent .mentor-bubble > .btn { margin-top: 14px; width: auto; }
 
 .mentor-composer { width: min(100% - 48px, 780px); margin: 0 auto; padding: 9px 0 18px; background: #fff; }

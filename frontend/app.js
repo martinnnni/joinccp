@@ -10,6 +10,7 @@ import { expandZip } from "./zip.js";
 import { updateWatermark, watermarkInspector } from "./watermark.js";
 import { counselorWorkspace } from "./counselor.js";
 import { mentorErrorText } from "../mentor-errors.js";
+import { typeReplyHtml } from "./typed-reply.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -744,7 +745,7 @@ function mentorPage() {
     const appendMessage = item => {
       const row = make("div", { className: "mentor-row " + item.role });
       const msg = make("div", { className: "mentor-message" });
-      if (item.role === "assistant" && !staffAgent) msg.innerHTML = renderMarkdown(item.content || "");
+      if (item.role === "assistant") msg.innerHTML = renderMarkdown(item.content || "");
       else msg.textContent = item.content || "";
       const body = make("div", { className: "mentor-bubble" }, msg);
       if (item.sources?.length) body.append(sourceView(item.sources));
@@ -823,6 +824,17 @@ function mentorPage() {
       const padding = parseFloat(getComputedStyle(log).paddingTop) || 0;
       const offset = row.getBoundingClientRect().top - log.getBoundingClientRect().top;
       log.scrollTop += offset - padding - 10;
+    };
+    const appendTypedReply = async (content, sources = []) => {
+      const row = appendMessage({ role: "assistant", content: "" });
+      focusReplyTop(row);
+      const finished = await typeReplyHtml(row.querySelector(".mentor-message"), renderMarkdown(content), {
+        alive, onProgress: () => focusReplyTop(row)
+      });
+      if (!finished) return null;
+      if (sources?.length) row.querySelector(".mentor-bubble").append(sourceView(sources));
+      focusReplyTop(row);
+      return row;
     };
     const reset = () => {
       mentorHistory = []; officeHistory = []; pendingOfficePlan = null; pendingOfficeButton = null; userReading = false;
@@ -936,7 +948,8 @@ function mentorPage() {
         officeHistory.push({ role: "user", content: question }, { role: "assistant", content: result.answer });
         if (officeHistory.length > 24) officeHistory = officeHistory.slice(-24);
         loading.remove();
-        const row = appendMessage({ role: "assistant", content: result.answer + (result.plan ? "\n\n待确认操作\n" + result.plan.preview : "") });
+        const row = await appendTypedReply(result.answer + (result.plan ? "\n\n待确认操作\n" + result.plan.preview : ""));
+        if (!row) return;
         if (result.roster) row.querySelector(".mentor-bubble").append(rosterEditor(result.roster, alive, message => {
           officeHistory = [];
           clearFile();
@@ -1030,28 +1043,8 @@ function mentorPage() {
         loading.remove();
         if (status.enabled || file || result.limitExceeded) {
           mentorHistory.push({ role: "user", content: displayQuestion }, { role: "assistant", content: result.answer || "", route: result.route, sources: result.sources || [] });
-          const row = appendMessage({ role: "assistant", content: "", sources: result.sources });
-          const msg = row.querySelector(".mentor-message");
-          focusReplyTop(row);
-          // 先按 markdown 渲染成最终排版，再逐字回填渲染后的文本，避免用户看到原始 markdown 符号
-          msg.innerHTML = renderMarkdown(result.answer || "");
-          const pending = [];
-          const walker = document.createTreeWalker(msg, NodeFilter.SHOW_TEXT);
-          let node;
-          while ((node = walker.nextNode())) {
-            if (node.nodeValue && node.nodeValue.length) { pending.push({ node, text: node.nodeValue }); node.nodeValue = ""; }
-          }
-          let tick = 0;
-          for (const item of pending) {
-            for (const ch of item.text) {
-              if (!alive()) return;
-              item.node.nodeValue += ch;
-              if (tick % 8 === 0) focusReplyTop(row);
-              tick++;
-              await new Promise(r => setTimeout(r, 14));
-            }
-          }
-          focusReplyTop(row);
+          const row = await appendTypedReply(result.answer || "", result.sources);
+          if (!row) return;
           if (result.action?.type === "navigate") {
             row.querySelector(".mentor-bubble").append(button("打开「" + agentRouteLabel(result.action.route) + "」", () => { closeMentor(); location.hash = result.action.route; }, "btn"));
           }
@@ -1077,7 +1070,7 @@ function mentorPage() {
           }
         } else {
           mentorHistory.push({ role: "user", content: displayQuestion });
-          focusReplyTop(appendMessage({ role: "assistant", content: result.sources?.length ? "找到以下相关资料：" : "目前没有找到相关资料，请换个更具体的问法。", sources: result.sources }));
+          await appendTypedReply(result.sources?.length ? "找到以下相关资料：" : "目前没有找到相关资料，请换个更具体的问法。", result.sources);
         }
       } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }
       finally { playGirlBack(); release(); attach.disabled = false; }

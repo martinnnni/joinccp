@@ -10,6 +10,8 @@ journalctl -u joinccp.service --since today -o cat | grep '"event":"mainland_acc
 
 ## 信任边界
 
+明确例外：仅额外放行 `103.85.24.220`，不放行其相邻 IP 或整个网段。例外在服务端 `regionAllowedIps` 中配置，仍须通过原有登录、院系和文件权限校验。
+
 - Node 仅监听 `127.0.0.1:8787`；公网入口仍为 Caddy。
 - Caddy 的 `header_up X-Real-IP {remote_host}` 必须保留，它会覆盖访客提供的同名头。
 - Node 仅信任来自本机代理的 X-Real-IP。非本机连接不能用请求头改变来源地址；代理提供无效地址时拒绝访问。
