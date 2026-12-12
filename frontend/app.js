@@ -12,6 +12,7 @@ import { counselorWorkspace } from "./counselor.js";
 import { mentorErrorText } from "../mentor-errors.js";
 import { typeReplyHtml } from "./typed-reply.js";
 import { authStory } from "./auth-story.js";
+import { hierarchyWorkspace } from "./hierarchy.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -549,7 +550,7 @@ function recordsPage(page) {
         ] : [
           displayTime(item.occurred_at), item.actor_name || item.actor_role || "访客",
           ({
-            login: "登录", login_failed: "登录失败", change_password: "修改密码",
+            login: "登录", view_student_materials: "查看学生材料状态", login_failed: "登录失败", change_password: "修改密码",
             submit_check: "提交材料", withdraw_check: "撤销材料", download_check: "下载学生材料",
             download_form: "下载表格", upload_form: "上传表格", monitor_approve: "学生管理员初审",
             set_deadline: "设置截止时间", office_execute: "执行办公助理任务",
@@ -1781,47 +1782,8 @@ const isStaffUser = () => me?.role === "admin" || me?.role === "counselor";
 
 function hierarchyPage() {
   const shell = make("div", { className: "view view-hierarchy" }, pageHead("STAFF / ORG", "管理体系", "查看各专业、班级与学生的培养状态，学生管理员置顶。"), skeleton());
-  (async () => { try {
-    const data = await api("/api/admin/hierarchy");
-    const badge = (label, cls) => make("span", { className: "badge " + cls, text: label });
-    const tree = make("div", { className: "hierarchy" });
-    for (const grade of data.grades) {
-      const majorTotal = grade.majors.reduce((n, m) => n + m.classes.length, 0);
-      const studentTotal = grade.majors.reduce((n, m) => n + m.classes.reduce((n2, c) => n2 + c.students.length, 0), 0);
-      const gradeNode = make("details", { className: "hierarchy-grade", open: "" },
-        make("summary", {},
-          make("strong", { text: grade.name }),
-          make("span", { className: "small muted", text: (grade.college_name ? grade.college_name + " · " : "") + grade.majors.length + " 个专业 · " + majorTotal + " 个班 · " + studentTotal + " 人" })));
-      for (const major of grade.majors) {
-        const classTotal = major.classes.reduce((n, c) => n + c.students.length, 0);
-        const majorNode = make("details", { className: "hierarchy-major" },
-          make("summary", {},
-            make("span", { className: "hierarchy-major-name", text: major.name }),
-            make("span", { className: "small muted", text: major.classes.length + " 个班 · " + classTotal + " 人" })));
-        for (const cls of major.classes) {
-          const classNode = make("details", { className: "hierarchy-class" },
-            make("summary", {},
-              make("span", { className: "hierarchy-class-name", text: cls.name }),
-              make("span", { className: "small muted", text: cls.students.length + " 人" }),
-              cls.monitor ? make("span", { className: "small", text: "学生管理员：" + cls.monitor.name }) : make("span", { className: "small muted", text: "未设学生管理员" })));
-          const list = make("ul", { className: "hierarchy-students" });
-          for (const s of cls.students) {
-            const tag = s.is_monitor ? badge("学生管理员", "monitor") : s.is_archived ? badge("已归档党员", "done") : badge("发展中", "developing");
-            list.append(make("li", { className: (s.is_monitor ? "is-monitor" : "") + (s.is_archived ? " is-archived" : "") },
-              make("span", { className: "hierarchy-student-name", text: s.name }),
-              make("span", { className: "small muted", text: s.student_no + (s.stage_name ? " · " + s.stage_name : "") }), tag));
-          }
-          if (!cls.students.length) list.append(make("li", { className: "small muted", text: "暂无学生" }));
-          classNode.append(list);
-          majorNode.append(classNode);
-        }
-        gradeNode.append(majorNode);
-      }
-      tree.append(gradeNode);
-    }
-    if (!data.grades.length) tree.append(make("div", { className: "empty-state" }, "暂无可管理的年级。"));
-    shell.replaceChildren(pageHead("STAFF / ORG", "管理体系", "查看各专业、班级与学生的培养状态，学生管理员置顶。"), tree);
-  } catch (error) { shell.replaceChildren(pageHead("STAFF / ORG", "管理体系"), notice(error.message, "error")); } })();
+  hierarchyWorkspace(shell, { make, pageHead, api, post, field, select, button, actionDialog, feedback, busy })
+    .catch(error => shell.replaceChildren(pageHead("STAFF / ORG", "管理体系"), notice(error.message, "error")));
   return shell;
 }
 

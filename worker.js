@@ -1023,6 +1023,14 @@ async function saveScopedDeadline(env, user, materialId, scope, deadline, finish
   await env.DB.batch(statements);
 }
 
+function managedMaterialStatus(item) {
+  if (item.review_status === "退回修改") return "退回修改";
+  if (item.review_status === "已通过" || item.status === "已通过") return "已通过";
+  if (item.review_status === "待审阅") return "待审阅";
+  return item.status === "已交" ? "已交" : "未交";
+}
+const materialMissing = item => ["未交", "退回修改"].includes(managedMaterialStatus(item));
+
 export async function adminRoutes(request, env, path, user, audit = {}) {
   if (!path.startsWith("/api/admin/")) return null;
   assert(isStaff(user), "需要辅导员或管理员权限", 403);
@@ -1118,8 +1126,23 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
       : { results: [] };
     const classIds = classes.results.map(c => c.id);
     const students = classIds.length
-      ? await env.DB.prepare("SELECT u.id,u.class_id,p.name,p.student_no,p.current_stage_slug,p.current_node_slug,s.name AS stage_name FROM users u JOIN profiles p ON p.user_id=u.id LEFT JOIN stages s ON s.slug=p.current_stage_slug WHERE u.role='student' AND u.deleted_at IS NULL AND u.class_id IN (" + classIds.map(() => "?").join(",") + ") ORDER BY p.name").bind(...classIds).all()
+      ? await env.DB.prepare("SELECT u.id,u.class_id,p.name,p.student_no,p.current_stage_slug,p.current_node_slug,s.name AS stage_name,n.name AS node_name FROM users u JOIN profiles p ON p.user_id=u.id LEFT JOIN stages s ON s.slug=p.current_stage_slug LEFT JOIN nodes n ON n.slug=p.current_node_slug WHERE u.role='student' AND u.deleted_at IS NULL AND u.class_id IN (" + classIds.map(() => "?").join(",") + ") ORDER BY p.name").bind(...classIds).all()
       : { results: [] };
+    const studentIds = students.results.map(s => s.id);
+    const materialRows = studentIds.length ? (await env.DB.prepare("SELECT p.user_id,m.name,m.required,r.status,c.review_status FROM profiles p JOIN materials m ON m.stage_slug=p.current_stage_slug LEFT JOIN material_records r ON r.student_id=p.user_id AND r.material_id=m.id LEFT JOIN checks c ON c.id=(SELECT id FROM checks WHERE student_id=p.user_id AND material_id=m.id ORDER BY id DESC LIMIT 1) WHERE p.user_id IN (" + studentIds.map(() => "?").join(",") + ")").bind(...studentIds).all()).results : [];
+    const missingByStudent = new Map();
+    for (const item of materialRows) {
+      if (!item.required) continue;
+      const summary = missingByStudent.get(item.user_id) || { materials: 0, reports: 0, total: 0 };
+      summary.total++;
+      if (materialMissing(item)) {
+        summary.materials++;
+        if (/汇报|报告/.test(item.name)) summary.reports++;
+      }
+      missingByStudent.set(item.user_id, summary);
+    }
+    const stages = (await env.DB.prepare("SELECT slug,name,position FROM stages ORDER BY position").all()).results;
+    const nodes = (await env.DB.prepare("SELECT slug,stage_slug,name,position FROM nodes ORDER BY stage_slug,position").all()).results;
     const majorsByGrade = {}, classesByMajor = {}, studentsByClass = {};
     for (const m of majors.results) (majorsByGrade[m.grade_id] ||= []).push(m);
     for (const c of classes.results) (classesByMajor[c.major_id] ||= []).push(c);
@@ -1136,12 +1159,14 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
           return {
             id: c.id, name: c.name,
             monitor: monitor ? { id: monitor.id, name: monitor.name } : null,
-            students: ranked.map(s => ({ id: s.id, name: s.name, student_no: s.student_no, stage_name: s.stage_name || "", is_archived: s.current_node_slug === "archive", is_monitor: s.id === c.monitor_user_id }))
+            students: ranked.map(s => ({ id: s.id, name: s.name, student_no: s.student_no, stage_name: s.stage_name || "", node_name: s.node_name || "", current_stage_slug: s.current_stage_slug, current_node_slug: s.current_node_slug,
+              required_material_count: missingByStudent.get(s.id)?.total || 0, missing_material_count: missingByStudent.get(s.id)?.materials || 0, missing_report_count: missingByStudent.get(s.id)?.reports || 0,
+              is_archived: s.current_node_slug === "archive", is_monitor: s.id === c.monitor_user_id }))
           };
         })
       }))
     }));
-    return json({ ok: true, grades: gradesOut });
+    return json({ ok: true, grades: gradesOut, stages, nodes });
   }
   if (path === "/api/admin/students/bulk-advance" && request.method === "POST") {
     const data = await bodyJson(request);
@@ -1236,6 +1261,15 @@ export async function adminRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/admin/invites" && request.method === "POST") {
     audit.action = "create_invites";
     return createInvites(env, user, await bodyJson(request));
+  }
+  const materialsMatch = /^\/api\/admin\/students\/(\d+)\/materials$/.exec(path);
+  if (materialsMatch && request.method === "GET") {
+    const student = await targetStudent(env, user, materialsMatch[1]);
+    const rows = (await env.DB.prepare("SELECT m.id,m.name,m.required,r.status,c.review_status,c.review_note FROM materials m LEFT JOIN material_records r ON r.material_id=m.id AND r.student_id=? LEFT JOIN checks c ON c.id=(SELECT id FROM checks WHERE student_id=? AND material_id=m.id ORDER BY id DESC LIMIT 1) WHERE m.stage_slug=? ORDER BY m.id")
+      .bind(student.id, student.id, student.current_stage_slug).all()).results;
+    audit.action = "view_student_materials"; audit.targets = String(student.id);
+    return json({ ok: true, student: { id: student.id, name: student.name, student_no: student.student_no },
+      materials: rows.map(item => ({ ...item, status: managedMaterialStatus(item), missing: !!item.required && materialMissing(item), is_report: /汇报|报告/.test(item.name) })) });
   }
   const studentMatch = /^\/api\/admin\/students\/(\d+)$/.exec(path);
   const profileMatch = /^\/api\/admin\/students\/(\d+)\/profile$/.exec(path);

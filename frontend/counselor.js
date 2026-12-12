@@ -20,6 +20,10 @@ export async function counselorWorkspace(shell, data, ui) {
   const selected = new Set();
   const detail = make("div", { className: "counselor-student-detail" });
   const summary = make("p", { className: "small muted" });
+  const search = field("搜索姓名或学号", "studentSearch", "search", false, "");
+  search.classList.add("counselor-search");
+  const searchInput = search.querySelector("input");
+  searchInput.placeholder = "输入姓名或学号，可直接定位学生";
   const major = select("专业", "major", [], "");
   const cls = select("班级", "class", [], "");
   const student = select("学生（姓名 / 学号）", "student", [], "");
@@ -40,12 +44,14 @@ export async function counselorWorkspace(shell, data, ui) {
   const majorId = item => data.classes.find(c => c.id === item.class_id)?.major_id;
   let visible = [];
   function updateChoices() {
-    options(majorInput, data.majors.map(m => [m.id, m.name]), "请先选择专业");
+    options(majorInput, data.majors.map(m => [m.id, m.name]), "全部专业");
     options(classInput, data.classes.filter(c => c.major_id === Number(majorInput.value)).map(c => [c.id, c.name]), majorInput.value ? "全部班级" : "请先选择专业");
     classInput.disabled = !majorInput.value;
-    visible = data.students.filter(s => majorId(s) === Number(majorInput.value) && (!classInput.value || s.class_id === Number(classInput.value)));
+    const query = searchInput.value.trim().toLocaleLowerCase();
+    visible = data.students.filter(s => (!majorInput.value || majorId(s) === Number(majorInput.value)) && (!classInput.value || s.class_id === Number(classInput.value))
+      && (!query || String(s.name).toLocaleLowerCase().includes(query) || String(s.student_no).toLocaleLowerCase().includes(query)));
     options(studentInput, visible.map(s => [s.id, s.name + " / " + s.student_no + " / " + className(s)]), visible.length ? "请选择学生查看档案" : "当前范围暂无学生");
-    studentInput.disabled = !majorInput.value || !visible.length;
+    studentInput.disabled = !visible.length;
     summary.textContent = "共 " + data.students.length + " 名学生，当前范围 " + visible.length + " 名。";
     const valid = new Set(data.students.map(s => s.id));
     for (const id of selected) if (!valid.has(id)) selected.delete(id);
@@ -214,9 +220,20 @@ export async function counselorWorkspace(shell, data, ui) {
   majorInput.addEventListener("change", () => { classInput.value = ""; studentInput.value = ""; updateChoices(); detail.replaceChildren(); });
   classInput.addEventListener("change", () => { studentInput.value = ""; updateChoices(); detail.replaceChildren(); });
   studentInput.addEventListener("change", showSelected);
+  searchInput.addEventListener("input", () => {
+    const previousStudent = studentInput.value;
+    updateChoices();
+    const query = searchInput.value.trim().toLocaleLowerCase();
+    const exact = visible.filter(s => [s.name, s.student_no].some(value => String(value).toLocaleLowerCase() === query));
+    const match = query && (exact.length === 1 ? exact[0] : visible.length === 1 ? visible[0] : null);
+    if (match) {
+      studentInput.value = String(match.id);
+      if (previousStudent !== studentInput.value || !detail.firstChild) showSelected();
+    } else { studentInput.value = ""; detail.replaceChildren(); }
+  });
   updateChoices();
   const records = panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" })), summary,
-    make("div", { className: "form-grid counselor-filters" }, major, cls, student), batch);
+    make("div", { className: "form-grid counselor-filters" }, search, major, cls, student), batch);
   records.classList.add("counselor-records");
   shell.replaceChildren(pageHead("COUNSELOR", title, "管理本年级学生档案与培养进度。", greeting()),
     make("div", { className: "counselor-overview" }, profile, records), detail, tools);

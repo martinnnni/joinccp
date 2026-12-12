@@ -80,8 +80,14 @@
 .counselor-batch-item input { accent-color: #a51f2d; }
 .counselor-student-detail > .student-row-actions { padding-bottom: 16px; border-bottom: 1px solid var(--console-border); }
 
-/* 个人资料与学生入口并排，具体学生的管理表单另起整行，避免半屏内挤压。 */
-.counselor-overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; align-items: start; min-width: 0; margin-bottom: 24px; }
+/* 个人资料、学生管理依次占整行，具体学生的管理表单同样保留完整宽度。 */
+.counselor-overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; min-width: 0; margin-bottom: 24px; }
+.counselor-search { grid-column: 1 / -1; }
+.counselor-profile { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); column-gap: 32px; }
+.counselor-profile > .panel-head, .counselor-profile > .counselor-profile-links { grid-column: 1 / -1; }
+.counselor-profile > .counselor-profile-name, .counselor-profile > .counselor-profile-scope, .counselor-profile > .counselor-profile-account { grid-column: 1; }
+.counselor-profile > .counselor-profile-counts { grid-column: 2; grid-row: 2 / 5; align-self: center; border-top: 0; border-left: 1px solid rgba(255,255,255,.35); padding: 0 0 0 32px; margin: 20px 0; }
+.counselor-profile > .counselor-profile-links { margin-top: 20px; }
 .counselor-overview > .panel { min-width: 0; margin: 0; }
 .counselor-profile {
   padding: 28px 30px; border: 0; border-radius: var(--r-md);
@@ -106,7 +112,36 @@
 @media (max-width: 767px) {
   .counselor-overview { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   .counselor-profile { padding: 24px 20px; }
+  .counselor-profile { display: block; }
+  .counselor-profile > .counselor-profile-counts { border-left: 0; border-top: 1px solid rgba(255,255,255,.35); padding: 20px 0 0; margin: 24px 0 20px; }
   .counselor-profile-counts { gap: 12px; }
+}
+
+.hierarchy-search { max-width: 640px; margin-bottom: 24px; }
+.hierarchy-feedback:empty { display: none; }
+.view-hierarchy .hierarchy-students > .hierarchy-member { display: grid; gap: 14px; min-width: 0; padding: 20px 0; border-top: 1px solid var(--line); }
+.hierarchy-member-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; min-width: 0; }
+.hierarchy-member-identity > p { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+.hierarchy-member-identity > strong { overflow-wrap: anywhere; }
+.hierarchy-missing { font-size: 14px; line-height: 1.6; color: var(--muted); }
+.hierarchy-missing.has-missing { color: var(--accent); }
+.hierarchy-member-controls { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; min-width: 0; }
+.hierarchy-action { min-width: 0; max-width: 100%; }
+.hierarchy-action > summary { padding: 10px 14px; border: 1px solid var(--line-strong); border-radius: var(--r-sm); color: var(--accent-deep); background: #fff; font-size: 14px; line-height: 1.5; cursor: pointer; overflow-wrap: anywhere; }
+.hierarchy-action[open] { flex-basis: 100%; }
+.hierarchy-action[open] > summary { margin-bottom: 16px; }
+.hierarchy-action > .form-grid { margin: 0; padding: 18px; background: var(--soft); border-radius: var(--r-sm); }
+.hierarchy-progress-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 12px; margin: 0; }
+.hierarchy-materials { min-width: 0; }
+.hierarchy-material-list { margin: 12px 0 0; padding: 0; list-style: none; }
+.view-hierarchy .hierarchy-material-list > li { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+.hierarchy-material-list > li > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.hierarchy-material-list .badge { flex-shrink: 0; }
+@media (max-width: 700px) {
+  .view-hierarchy .hierarchy-students { padding-left: 16px; }
+  .hierarchy-member-controls > button, .hierarchy-member-controls > .hierarchy-action { width: 100%; }
+  .hierarchy-action > .form-grid { padding: 14px; }
+  .hierarchy-progress-actions > button { width: 100%; }
 }
 @media (max-width: 767px) {
   .counselor-filters { padding: 14px; }

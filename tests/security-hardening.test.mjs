@@ -94,6 +94,49 @@ function setup(t) {
   return { db, env, tokens, files, call };
 }
 
+test("管理体系按当前阶段显示未交报告，辅导员不能越级读取或操作学生", async t => {
+  const { db, tokens, call } = setup(t);
+  db.exec(`INSERT INTO materials(id,slug,stage_slug,name,category,fill_method,required) VALUES
+    (500,'test-current-report','application','本阶段思想汇报','A','red',1),
+    (501,'test-optional-report','application','选交报告','A','red',0),
+    (502,'test-future-report','activist','未来阶段思想汇报','A','red',1);
+    INSERT INTO material_records(student_id,material_id,status) VALUES(11,500,'已交');`);
+  const hierarchy = await (await call("/api/admin/hierarchy", {cookie:tokens[2]})).json();
+  assert.equal(hierarchy.grades.length,1);
+  const students = hierarchy.grades.flatMap(g=>g.majors.flatMap(m=>m.classes.flatMap(c=>c.students)));
+  assert.ok(!students.some(s=>s.id===13));
+  assert.equal(students.find(s=>s.id===10).missing_report_count,1);
+  assert.equal(students.find(s=>s.id===11).missing_report_count,0);
+  assert.ok(hierarchy.stages.length>0 && hierarchy.nodes.length>0);
+  const own = await (await call("/api/admin/students/10/materials", {cookie:tokens[2]})).json();
+  assert.equal(own.materials.find(m=>m.id===500).missing,true);
+  assert.equal(own.materials.find(m=>m.id===501).missing,false);
+  assert.ok(!own.materials.some(m=>m.id===502));
+  assert.equal((await call("/api/admin/students/13/materials",{cookie:tokens[2]})).status,403);
+  assert.equal((await call("/api/admin/students/10/materials",{cookie:tokens[10]})).status,403);
+  assert.equal((await call("/api/admin/classes/monitor",{method:"POST",cookie:tokens[2],body:{classId:4,studentId:13}})).status,404);
+  assert.equal((await call("/api/admin/students/13",{method:"POST",cookie:tokens[2],body:{nodeSlug:'apply'}})).status,403);
+});
+
+test("管理体系可设置取消班级管理员并更新培养进度，退回报告仍计入待交", async t => {
+  const {db,tokens,call}=setup(t);
+  db.exec("INSERT INTO materials(id,slug,stage_slug,name,category,fill_method) VALUES(500,'test-returned-report','application','思想汇报','A','red'); INSERT INTO material_records(student_id,material_id,status) VALUES(10,500,'已交'); INSERT INTO checks(student_id,material_id,r2_key,filename,review_status) VALUES(10,500,'test','test.docx','退回修改');");
+  const returned=await (await call('/api/admin/students/10/materials',{cookie:tokens[2]})).json();
+  assert.equal(returned.materials.find(m=>m.id===500).status,'退回修改');
+  assert.equal(returned.materials.find(m=>m.id===500).missing,true);
+  for(const studentId of [10,null]){
+    assert.equal((await call('/api/admin/classes/monitor',{method:'POST',cookie:tokens[2],body:{classId:1,studentId}})).status,200);
+    assert.equal(db.prepare('SELECT monitor_user_id FROM classes WHERE id=1').get().monitor_user_id,studentId);
+  }
+  const nextNode=db.prepare("SELECT slug FROM nodes WHERE stage_slug='activist' ORDER BY position LIMIT 1").get();
+  assert.equal((await call('/api/admin/students/10',{method:'POST',cookie:tokens[2],body:{nodeSlug:nextNode.slug}})).status,200);
+  assert.equal(db.prepare('SELECT current_stage_slug FROM profiles WHERE user_id=10').get().current_stage_slug,'activist');
+  const current=await (await call('/api/admin/students/10/materials',{cookie:tokens[2]})).json();
+  assert.ok(!current.materials.some(m=>m.id===500));
+  assert.equal((await call('/api/admin/students/bulk-advance',{method:'POST',cookie:tokens[2],body:{studentIds:[10]}})).status,200);
+  assert.equal(db.prepare('SELECT current_stage_slug FROM profiles WHERE user_id=10').get().current_stage_slug,'development-target');
+});
+
 test("P1-1: 分层截止时间按 班级 > 专业 > 年级 > 全校 生效，且辅导员严格隔离在管辖年级内", async t => {
   const { db, tokens, call } = setup(t);
   const materialId = db.prepare("SELECT id FROM materials WHERE stage_slug='application' ORDER BY id LIMIT 1").get().id;
