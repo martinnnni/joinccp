@@ -411,20 +411,73 @@
 .mentor-plan-preview { margin-top: 10px; padding: 10px 12px; border: 1px solid rgba(165, 31, 45, .22); border-radius: 8px; background: #fffafa; color: var(--mentor-ink, #1c1c1c); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mentor-bubble .btn { margin-top: 10px; }
 
-.office-task-card { width: 100%; min-width: 0; margin-top: 16px; padding: 18px 0 4px; border-top: 1px solid var(--mentor-line, #ddd4d5); white-space: normal; }
-.office-task-card h3 { margin: 0 0 16px; font-size: 18px; font-weight: 650; line-height: 1.4; }
-.office-task-fields { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; min-width: 0; margin-top: 14px; }
-.office-task-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; color: #383133; font-size: 13px; line-height: 1.6; }
+/* Office tasks use the same warm white, fine rules and wine-red controls as the staff workspace. */
+.office-agent .mentor-hero { position: relative; inset: auto; flex: 0 0 196px; width: 100%; }
+.office-agent .mentor-thread { padding-top: 20px; }
+.office-agent.hero-collapsed .mentor-thread { padding-top: 58px; }
+.mentor-row.office-task-message { width: 100%; }
+.mentor-row.office-task-message > .mentor-bubble { flex: 1 1 0; width: 0; }
+.office-task-card { container-type: inline-size; box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; margin-top: 16px; padding: 20px; border: 1px solid var(--line-strong, #d3c8c9); border-radius: 14px; background: var(--surface, #fff); color: var(--ink, #1c1517); white-space: normal; overflow-wrap: anywhere; }
+.office-task-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-width: 0; }
+.office-task-heading h3 { min-width: 0; margin: 0; font-family: var(--body); font-size: 18px; font-weight: 650; line-height: 1.5; }
+.office-task-status { flex-shrink: 0; margin-top: 2px; padding: 3px 8px; border-radius: 5px; background: var(--soft, #f5eeef); color: var(--muted, #6b5f62); font-size: 11px; line-height: 1.6; }
+.office-task-card[data-state="prepared"] .office-task-status { background: var(--accent-soft); color: var(--accent); }
+.office-task-card[data-state="executed"] .office-task-status { background: var(--success-soft); color: var(--success); }
+.office-task-switch { margin-top: 8px; min-width: 0; }
+.office-task-switch summary { width: fit-content; color: var(--muted); font-size: 12px; line-height: 1.8; cursor: pointer; text-underline-offset: 3px; }
+.office-task-switch[open] summary { margin-bottom: 10px; }
+.office-task-switch summary:hover { color: var(--accent); }
+.office-task-fields { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; min-width: 0; margin-top: 18px; }
+.office-task-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; margin: 0; color: var(--ink); font-size: 13px; line-height: 1.65; }
 .office-task-field > span { font-weight: 600; }
-.office-task-card :is(input,select,textarea) { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; padding: 10px 11px; border: 1px solid #c9bfc1; border-radius: 8px; background: #fff; color: #272124; font: inherit; line-height: 1.5; caret-color: #a51f2d; }
-.office-task-card textarea { min-height: 96px; resize: vertical; }
-.office-task-card :is(input,select,textarea,button):focus-visible { outline: 2px solid #a51f2d; outline-offset: 3px; }
-.office-task-wide { grid-column: 1 / -1; }
-.office-task-row { padding: 12px 0; border-bottom: 1px solid #e4dcdd; }
-.office-task-row .btn { justify-self: start; }
-.office-task-hint { margin: 14px 0 0; color: #686064; font-size: 12px; line-height: 1.7; }
-.office-task-feedback { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
-.office-task-feedback.has-error { color: #a51f2d; }
-.office-task-preview { padding: 14px 0; margin: 14px 0 0; border-top: 1px solid #ddd4d5; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
-.office-task-result { min-width: 0; }
-@media (max-width: 600px) { .office-task-fields { grid-template-columns: minmax(0,1fr); } .office-task-card { padding-top: 14px; } }
+.office-task-card :is(input,select,textarea) { box-sizing: border-box; display: block; width: 100%; min-width: 0; max-width: 100%; min-height: 44px; margin: 0; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: #fff; color: var(--ink); font: inherit; line-height: 1.6; caret-color: var(--accent); box-shadow: none; }
+.office-task-card select { text-overflow: ellipsis; padding-right: 26px; }
+.office-task-card textarea { min-height: 112px; resize: vertical; }
+.office-task-card input[type="file"] { padding: 8px; font-size: 12px; }
+.office-task-card input[type="file"]::file-selector-button { margin-right: 10px; padding: 6px 9px; border: 0; border-radius: 5px; background: var(--soft); color: var(--accent-deep); font: inherit; cursor: pointer; }
+.office-task-card :is(input,select,textarea):hover { border-color: #aa9297; }
+.office-task-card :is(input,select,textarea,button,summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.office-task-card :disabled { cursor: not-allowed; opacity: .6; }
+.office-task-wide { grid-column: 1 / -1; min-width: 0; }
+.office-task-scope { padding: 14px; background: #faf7f7; border-radius: 8px; }
+.office-task-scope .office-task-fields:empty { display: none; }
+.office-task-rows h4, .office-task-result h4 { margin: 0 0 12px; color: var(--ink); font-size: 13px; font-weight: 650; line-height: 1.6; }
+.office-task-entry { min-width: 0; padding: 14px 0; border-top: 1px solid var(--line); }
+.office-task-row-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; }
+.office-task-row { margin-top: 10px; }
+.office-task-filename { padding: 8px 10px; border-radius: 6px; background: var(--soft); color: var(--ink); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.office-task-remove { flex-shrink: 0; min-height: 36px; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--accent); font: inherit; cursor: pointer; }
+.office-task-remove:hover { background: var(--accent-soft); }
+.office-task-empty { margin: 0; padding: 14px 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.office-task-card .btn { width: auto; max-width: 100%; min-width: 0; min-height: 44px; margin: 0; padding: 10px 15px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent); color: #fff; box-shadow: none; font-size: 13px; line-height: 1.6; white-space: normal; overflow-wrap: anywhere; }
+.office-task-card .btn:hover { background: var(--accent-deep); }
+.office-task-card .btn.secondary { margin-top: 12px; border-color: var(--line-strong); background: #fff; color: var(--accent); }
+.office-task-card .btn.secondary:hover { background: var(--soft); }
+.office-task-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.office-task-hint { flex: 1 1 180px; min-width: 0; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.office-task-feedback { margin-top: 12px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.8; }
+.office-task-feedback:empty, .office-task-result:empty { display: none; }
+.office-task-feedback.has-error { color: var(--accent); }
+.office-task-result { min-width: 0; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line-strong); }
+.office-task-preview { max-height: 300px; overflow-y: auto; overscroll-behavior: contain; margin: 0 0 16px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.9; font-size: 13px; scrollbar-color: var(--line-strong) transparent; }
+.office-task-card ::selection { background: var(--accent-soft); color: var(--accent-deep); }
+@container (max-width: 420px) {
+  .office-task-fields { grid-template-columns: minmax(0,1fr); gap: 14px; }
+  .office-task-footer { align-items: stretch; flex-direction: column; }
+  .office-task-footer .office-task-hint { flex-basis: auto; }
+  .office-task-footer .btn, .office-task-result > .btn { width: 100%; }
+}
+@media (max-width: 600px) {
+  .office-task-card { padding: 15px; border-radius: 12px; }
+  .office-task-fields { grid-template-columns: minmax(0,1fr); }
+  .office-task-heading h3 { font-size: 17px; }
+  .office-task-card :is(input:not([type="file"]),select,textarea) { font-size: 16px; }
+  .office-task-scope { padding: 12px; }
+  .office-task-card .btn { min-height: 46px; }
+}
+@media (max-height: 560px) and (max-width: 1024px) {
+  .office-agent .mentor-hero { flex-basis: 124px; }
+  .office-agent .mentor-girl { width: 64px; height: 82px; }
+  .office-agent .mentor-titlebox { top: 66px; min-width: 180px; padding: 12px 22px 8px; }
+  .office-agent .mentor-titlebox strong { font-size: 13px; }
+}

@@ -10,6 +10,7 @@ import { identifyMessages, parseIdentification, reviewMessages, parseReview, for
 import { isCurrentTimeQuestion, getCurrentTime } from "./mentor-time.js";
 import { officeMessages, parseOfficePlan } from "./office-agent.js";
 import { OFFICE_CARD_LABELS, OFFICE_READ_ACTIONS, officeRequestKind, seedOfficeCard } from "./office-cards.js";
+import { officeHistoryWindow, officeContextSnapshot, officeContinuation, officeContextMessage, mergeOfficeFollowup } from "./office-context.js";
 import { decideAgentPolicy, protectedMentorIntent } from "./agent-policy.js";
 import { FORM_SCHEMA, redactPhone, looksLikeActionRequest, isAccountDeletionRequest, isProxyRequest, studentActionMessages, parseStudentAction } from "./mentor-actions.js";
 
@@ -419,7 +420,12 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
   if ((path === "/api/mentor/retrieve" || path === "/api/mentor/chat") && request.method === "POST") {
     const data = await bodyJson(request), question = clean(data.question, 500);
     assert(question.length >= 2, "请输入至少两个字的问题");
-    const history = Array.isArray(data.history) ? data.history.slice(-6) : [];
+    const staffConversation = user?.role === "counselor" || user?.role === "admin";
+    const history = staffConversation ? officeHistoryWindow(data.history) : Array.isArray(data.history) ? data.history.slice(-6) : [];
+    const questionMessages = messages => {
+      if(staffConversation) messages.splice(1,0,{role:"system",content:"当前用户是老师，你以办公助理身份回答本次问题。结合最近对话理解指代；卡片信息只是对话参考，不是实时学生数据或执行凭证。本接口只回答，不执行操作，不声称已完成任何写入。"},...history);
+      return messages;
+    };
     const previousQuestion = history.filter(item => item?.role === "user").at(-1)?.content || "";
     if (protectedMentorIntent(question)) {
       const decision = decideAgentPolicy({ role: user?.role || "guest", capability: "mentor.personal", actorId: user?.id });
@@ -489,13 +495,13 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
           ? retrieve(question, { stageSlug: user?.current_stage_slug, previousQuestion }).filter(item => item.similarity >= config.similarityThreshold).slice(0, 3) : [];
         decision.sources = publicSources(relevant);
         decision.topSimilarity = relevant.length ? Math.max(...relevant.map(item => item.similarity)) : null;
-        answer = clean(await deepSeekContent(env, { model: config.classifierModel, messages: chitchatMessages(question, config, relevant), stream: false, reasoning_effort: "none", max_tokens: 850 }), 4000);
+        answer = clean(await deepSeekContent(env, { model: config.classifierModel, messages: questionMessages(chitchatMessages(question, config, relevant)), stream: false, reasoning_effort: "none", max_tokens: 850 }), 4000);
       } else if (decision.route === "business" || decision.route === "advisory") {
         const node = user?.current_node_slug ? await env.DB.prepare("SELECT name FROM nodes WHERE slug=?").bind(user.current_node_slug).first() : null;
         const messages = decision.route === "advisory"
-          ? advisoryMessages(question, { stageSlug: user?.current_stage_slug, nodeName: node?.name || "", history })
-          : modelMessages(question, decision.matches, { stageSlug: user?.current_stage_slug, nodeName: node?.name || "", history });
-        answer = clean(await deepSeekContent(env, { model: "deepseek-flash", messages, stream: false, reasoning_effort: "none", max_tokens: 1100, temperature: 0.2 }), 4000);
+          ? advisoryMessages(question, { stageSlug: user?.current_stage_slug, nodeName: node?.name || "", history:staffConversation?[]:history })
+          : modelMessages(question, decision.matches, { stageSlug: user?.current_stage_slug, nodeName: node?.name || "", history:staffConversation?[]:history });
+        answer = clean(await deepSeekContent(env, { model: "deepseek-flash", messages:questionMessages(messages), stream: false, reasoning_effort: "none", max_tokens: 1100, temperature: 0.2 }), 4000);
       }
     } catch (error) {
       if (error instanceof HttpError && typeof error.code === "string" && /^M-/.test(error.code)) {
@@ -1818,18 +1824,22 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
     const data = await bodyJson(request);
     const question = clean(data.question, 1000), documentText = clean(data.documentText, 25000);
     const files = Array.isArray(data.files) ? data.files.slice(0, 11).map(item => ({ name: clean(item?.name, 150) })) : [];
-    const history = Array.isArray(data.history) ? data.history.slice(-12) : [];
+    const history = officeHistoryWindow(data.history);
+    const context = officeContextSnapshot(data.context);
+    if (context) enforceAgentPolicy(user,"office.tool",audit,context.action.type);
+    const continuing = officeContinuation(question,context,history);
+    const contextMessage = officeContextMessage(context);
     assert(question || documentText || files.length, "请描述任务或上传文件");
     if (isIdentityQuestion(question)) return json({ ok: true, answer: "我是中国民航大学理学院独立开发的党员发展辅助系统。作为办公助理，我可以帮你整理和执行已确认的站内任务。", plan: null });
     if (isCurrentTimeQuestion(question)) return json({ ok: true, answer: getCurrentTime(), plan: null });
-    const answerQuestion = () => mentorRoutes(new Request(new URL("/api/mentor/chat",request.url), {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({question,history})}),env,"/api/mentor/chat",user,audit);
+    const answerQuestion = () => mentorRoutes(new Request(new URL("/api/mentor/chat",request.url), {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({question,history: contextMessage ? [...history,{role:"assistant",content:contextMessage}] : history})}),env,"/api/mentor/chat",user,audit);
     if (data.editable === true && officeRequestKind(question) === "question" && !/(?:哪些|多少|查询|查看).*(?:学生|辅导员|已交|未交|待审|提交记录)/.test(question)) return answerQuestion();
     const fallbackCard = async () => {
       const scoped = await officeCatalog(env,user), draft = seedOfficeCard(question,scoped,files);
       if(draft.type) enforceAgentPolicy(user,"office.tool",audit,draft.type);
       return json({ok:true,answer:"请在操作卡片中核对并补充。",draft,catalog:scoped,plan:null});
     };
-    if (data.editable === true && !documentText && (!question && files.length || question.length <= 18 && officeRequestKind(question) === "operation")) return fallbackCard();
+    if (data.editable === true && !continuing && !documentText && (!question && files.length || question.length <= 18 && officeRequestKind(question) === "operation")) return fallbackCard();
     if (!data.editable && files.length && !question && !history.some(item => item?.role === "user" && item.content?.trim?.())) {
       return json({ ok: true, answer: "附件已选好。请告诉我要怎样处理，例如归档到某位学生的材料，或放入某个阶段的资料下载区。", plan: null });
     }
@@ -1838,20 +1848,20 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
     const catalog = await officeCatalog(env,user);
     const references = retrieve(question).filter(item => item.similarity >= mentorConfig(env).similarityThreshold).slice(0, 3);
     let raw;
-    try { raw = await deepSeekContent(env, { model: "deepseek-flash", messages: officeMessages(question, documentText, files, user.role, catalog, history, references, {editable: data.editable === true}), response_format: { type: "json_object" }, reasoning_effort: "none", stream: false, max_tokens: 2800, temperature: 0.1 }); }
-    catch(error) { if(data.editable === true && officeRequestKind(question) === "operation") return fallbackCard(); throw error; }
+    try { raw = await deepSeekContent(env, { model: "deepseek-flash", messages: officeMessages(question, documentText, files, user.role, catalog, history, references, {editable: data.editable === true,contextMessage}), response_format: { type: "json_object" }, reasoning_effort: "none", stream: false, max_tokens: 4000, temperature: 0.1 }); }
+    catch(error) { if(data.editable === true && !continuing && officeRequestKind(question) === "operation") return fallbackCard(); throw error; }
     let parsed;
     try { parsed = parseOfficePlan(raw, {partial:data.editable === true}); } catch (error) {
-      if (data.editable === true && officeRequestKind(question) === "operation") {
+      if (data.editable === true && !continuing && officeRequestKind(question) === "operation") {
         return fallbackCard();
       }
       if (data.editable === true) throw new HttpError(502,"办公助理返回格式无效");
       return json({ ok: true, answer: error.message + "。请补充具体信息。", plan: null });
     }
     if (data.editable === true && officeRequestKind(question) === "question" && parsed.action && !OFFICE_READ_ACTIONS.has(parsed.action.type)) {
-      return mentorRoutes(new Request(new URL("/api/mentor/chat",request.url), {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({question,history})}),env,"/api/mentor/chat",user,audit);
+      return answerQuestion();
     }
-    if (data.editable === true && !parsed.action && officeRequestKind(question) === "operation") parsed.action = seedOfficeCard(question);
+    if (data.editable === true && !continuing && !parsed.action && officeRequestKind(question) === "operation") parsed.action = seedOfficeCard(question);
     if (!parsed.action) return data.editable === true ? answerQuestion() : json({ ok: true, answer: parsed.reply, plan: null });
     const proposed = decideAgentPolicy({ role: user.role, capability: "office.tool", action: parsed.action.type, actorId: user.id });
     if (!proposed.allowed) {
@@ -1859,6 +1869,7 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
       audit.action = "pep_deny"; audit.targets = "office.tool:" + parsed.action.type;
       return json({ ok: true, answer: proposed.reason === "admin_only" ? "仅管理员可执行此操作。" : "当前角色无权执行该操作。", plan: null });
     }
+    parsed.action=mergeOfficeFollowup(parsed.action,context,continuing);
     if (data.editable === true && !OFFICE_READ_ACTIONS.has(parsed.action.type)) {
       const scoped = await officeCatalog(env,user);
       return json({ok:true,answer:"操作卡片已准备好，请核对范围和内容。",draft:seedOfficeCard(question,scoped,files,parsed.action),catalog:scoped,plan:null});

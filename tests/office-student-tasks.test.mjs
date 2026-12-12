@@ -117,6 +117,19 @@ test("普通问题走问答接口，即使模型误判也不写操作计划",asy
   assert.ok(!prompts.some(p=>p.includes("你是中国民航大学理学院党员发展辅助系统的办公助理")));
   assert.equal(db.prepare("SELECT count(*) AS n FROM office_plans").get().n,0);
 });
+test("普通问答也保留较早上下文和卡片参考，不误变成写操作",async t=>{
+  const {call}=setup(t);let finalMessages;
+  t.mock.method(globalThis,"fetch",async(_url,init)=>{
+    const payload=JSON.parse(init.body);
+    if(!payload.response_format)finalMessages=payload.messages;
+    return Response.json({choices:[{message:{content:payload.response_format?JSON.stringify({intent:"business",reason:"系统使用"}):"可以先检查通知范围。"}}]});
+  });
+  const history=[{role:"user",content:"早先约定的主题是年级材料提醒"},...Array.from({length:10},(_,i)=>({role:i%2?"assistant":"user",content:"交流步骤 "+i}))];
+  const result=await (await call("plan",{editable:true,question:"怎么使用站内通知？",history,context:{action:{type:"send_notifications",title:"本周材料提醒",audience:{classId:2}},status:"editing"}})).json();
+  assert.ok(result.answer);assert.equal(result.draft,undefined);
+  assert.ok(finalMessages.some(m=>m.content.includes("早先约定的主题")));
+  assert.ok(finalMessages.some(m=>m.content.includes("本周材料提醒")));
+});
 test("范围修改与批量重置使用真实学生快照，取消管理员和清除期限必须明确",async t=>{
   const {db,call}=setup(t);
   const update=await (await call("prepare",{action:{type:"update_students",audience:{classId:2},changes:{grade:"2027"}}})).json();
@@ -150,6 +163,18 @@ test("卡片可按班级审阅最新待审材料，且不会触碰其他年级",
   await call("execute",{planId:result.plan.id,jitToken:result.plan.jitToken});
   assert.equal(db.prepare("SELECT review_status FROM checks WHERE student_id=11").get().review_status,"已通过");
   assert.equal(db.prepare("SELECT review_status FROM checks WHERE student_id=13").get().review_status,"待审阅");
+});
+test("短追问进入上下文模型，保留卡片编辑内容且仍只生成草稿",async t=>{
+  const {db,call}=setup(t);let payload;
+  t.mock.method(globalThis,"fetch",async(_url,init)=>{
+    payload=JSON.parse(init.body);
+    return Response.json({choices:[{message:{content:JSON.stringify({reply:"范围已调整",action:{type:"send_notifications",audience:{classId:2}}})}}]});
+  });
+  const result=await (await call("plan",{editable:true,question:"改成甲一班",context:{action:{type:"send_notifications",audience:{all:true},title:"提醒",content:"老师编辑过的正文"},status:"prepared"},history:[{role:"user",content:"发送站内通知"}]})).json();
+  assert.equal(result.draft.type,"send_notifications");assert.equal(result.draft.content,"老师编辑过的正文");
+  assert.deepEqual(result.draft.audience,{classId:2});assert.equal(result.plan,null);
+  assert.ok(payload.messages.some(m=>m.content.includes("老师编辑过的正文")));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM notifications").get().n,0);
 });
 
 test("站内信预览确定收件人，确认只发送一次，执行前复核院系", async t => {

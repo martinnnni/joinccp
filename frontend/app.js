@@ -14,6 +14,7 @@ import { typeReplyHtml } from "./typed-reply.js";
 import { authStory } from "./auth-story.js";
 import { hierarchyWorkspace } from "./hierarchy.js";
 import { officeCardEditor } from "./office-card.js";
+import { officeContextSnapshot, officeHistoryWindow } from "../office-context.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -805,6 +806,8 @@ function mentorPage() {
     let pendingOfficePlan = null;
     let pendingOfficeButton = null;
     let officeHistory = [];
+    let officeContext = null;
+    let officeSession = 0;
     let selectedFile = null;
     let selectedFiles = [];
     const fileInput = make("input", { type: "file", accept: ".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document", className: "mentor-file-input", "aria-label": "选择 Word DOCX 或 PDF 文件" });
@@ -887,6 +890,7 @@ function mentorPage() {
     };
     const reset = () => {
       mentorHistory = []; officeHistory = []; pendingOfficePlan = null; pendingOfficeButton = null; userReading = false;
+      officeContext = null; officeSession++;
       mentorConversationId = randomHex(16);
       log.replaceChildren(empty);
       textarea.value = ""; clearFile(); textarea.focus();
@@ -957,7 +961,8 @@ function mentorPage() {
     const resize = () => { textarea.style.height = "auto"; textarea.style.height = Math.min(textarea.scrollHeight, 176) + "px"; };
     textarea.addEventListener("input", resize);
     textarea.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
-    const mountOfficeConfirmation = (host, plan, files, lockCard = () => {}) => {
+    const mountOfficeConfirmation = (host, plan, files, lockCard = () => {}, setCardState = () => {}) => {
+      const planContext=officeContextSnapshot(officeContext), session=officeSession;
       if (pendingOfficeButton) pendingOfficeButton.disabled = true;
           pendingOfficePlan = plan.id;
           const plannedFiles = files.slice();
@@ -994,12 +999,18 @@ function mentorPage() {
                 outcome = await api("/api/office/execute", { method: "POST", body });
               } else outcome = await post("/api/office/execute", { planId: plan.id, jitToken: plan.jitToken });
               if (!alive()) return;
+              if(session===officeSession) {
+                officeContext=officeContextSnapshot({...planContext,status:"executed"});
+                officeHistory=officeHistoryWindow([...officeHistory,{role:"assistant",content:"服务端执行结果："+outcome.message}]);
+                setCardState("executed");
+              }
               progress.remove();
               pendingOfficePlan = null;
               pendingOfficeButton = null;
               clearFile();
               focusReplyTop(appendMessage({ role: "assistant", content: outcome.message + (temporaryPassword ? "\n\n本次临时密码（仅显示在此处）： " + temporaryPassword : "") + (passwordList ? "\n\n临时密码（请通过可信渠道交给对应学生）：\n" + passwordList.join("\n") : "") }));
             } catch (error) {
+              if(session===officeSession)setCardState("failed");
               progress.remove();
               confirm.disabled = false;
               focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
@@ -1010,6 +1021,7 @@ function mentorPage() {
     };
     const handleOfficeSubmit = async (question, files) => {
       if (!question && !files.length) return;
+      const session=officeSession;
       if (pendingOfficeButton) pendingOfficeButton.disabled = true;
       pendingOfficeButton = null;
       pendingOfficePlan = null;
@@ -1043,23 +1055,28 @@ function mentorPage() {
         }
         const result = structuredRoster?.length
           ? { ...await post("/api/office/roster-preview", { rows: structuredRoster }), answer: "请逐行核对名单，选择班级后校验。" }
-          : await post("/api/office/plan", { editable: true, question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistory.slice(-12) });
-        if (!alive()) return;
+          : await post("/api/office/plan", { editable: true, question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistoryWindow(officeHistory), context:officeContext });
+        if (!alive() || session!==officeSession) return;
         officeHistory.push({ role: "user", content: question }, { role: "assistant", content: result.answer });
-        if (officeHistory.length > 24) officeHistory = officeHistory.slice(-24);
+        officeHistory = officeHistoryWindow(officeHistory);
         loading.remove();
         const row = await appendTypedReply(result.answer + (result.plan ? "\n\n待确认操作\n" + result.plan.preview : ""));
-        if (!row) return;
+        if (!row || session!==officeSession) return;
         if (result.roster) row.querySelector(".mentor-bubble").append(rosterEditor(result.roster, alive, message => {
-          officeHistory = [];
+          officeHistory = officeHistoryWindow([...officeHistory,{role:"assistant",content:"服务端执行结果："+message}]);
+          officeContext=null;
           clearFile();
           focusReplyTop(appendMessage({ role: "assistant", content: message }));
         }));
-        if (result.draft) row.querySelector(".mentor-bubble").append(officeCardEditor({
+        if (result.draft) {
+          row.classList.add("office-task-message");
+          row.querySelector(".mentor-bubble").append(officeCardEditor({
           draft: result.draft, catalog: result.catalog, files, make, post, alive,
           invalidate: () => { if (pendingOfficeButton) pendingOfficeButton.disabled = true; pendingOfficePlan = null; },
+          onContext: value => {if(session===officeSession)officeContext=officeContextSnapshot(value);},
           onError: mentorErrorText, onPlan: mountOfficeConfirmation
-        }));
+          }));
+        }
         if (result.plan) mountOfficeConfirmation(row.querySelector(".mentor-bubble"), result.plan, files);
         focusReplyTop(row);
       } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }

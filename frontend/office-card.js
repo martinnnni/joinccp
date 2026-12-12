@@ -1,13 +1,16 @@
-import { OFFICE_READ_ACTIONS } from "../office-cards.js";
+import { OFFICE_CARD_LABELS } from "../office-cards.js";
 
 // Drafts are editable UI state. The server creates a fresh immutable authorization only after preview.
-export function officeCardEditor({ draft, catalog, files = [], make, post, onPlan, invalidate, onError, alive }) {
+export function officeCardEditor({ draft, catalog, files = [], make, post, onPlan, invalidate, onError, alive, onContext = () => {} }) {
   let action = structuredClone(draft), revision = 0, attachments = files.slice(), sending = false;
   const host = make("section", {className:"office-task-card", "aria-label":"可编辑操作卡片"});
   const body = make("div", {className:"office-task-fields"});
   const feedback = make("div", {className:"office-task-feedback", role:"status", "aria-live":"polite"});
   const preview = make("div", {className:"office-task-result"});
-  const changed = () => { revision++; invalidate(); preview.replaceChildren(); feedback.textContent = ""; };
+  const title = make("h3",{text:OFFICE_CARD_LABELS[action.type] || "选择操作"});
+  const status = make("span",{className:"office-task-status",text:"待完善"});
+  const sync = state => { host.dataset.state=state; status.textContent=({editing:"待完善",prepared:"待确认",executed:"已完成",failed:"待重试"})[state];onContext({action,status:state}); };
+  const changed = () => { revision++; invalidate(); preview.replaceChildren(); feedback.textContent = ""; feedback.classList.remove("has-error");sync("editing"); };
   const label = (text, control, wide = false) => make("label", {className:"office-task-field" + (wide ? " office-task-wide" : "")}, make("span",{text}), control);
   function input(text, value, set, type="text", wide=false) {
     const el = make(type === "textarea" ? "textarea" : "input", type === "textarea" ? {rows:3, "aria-label":text} : {type, "aria-label":text});
@@ -58,22 +61,28 @@ export function officeCardEditor({ draft, catalog, files = [], make, post, onPla
     if(!Array.isArray(action[key])) action[key]=[];
     const section=make("div",{className:"office-task-wide office-task-rows"});
     const list=make("div",{});
+    const counter=make("h4");
     const render=()=>{
+      counter.textContent=({students:"学生名单",counselors:"辅导员名单",files:"附件归属",rows:"逐项设置"})[key]+" · "+action[key].length+" 项";
       list.replaceChildren(...action[key].map((row,index)=>{
         const fields=make("div",{className:"office-task-fields office-task-row"});
-        for(const [key,title,items] of columns) fields.append(items ? selectField(key,title,items(),row) : input(title,row[key],v=>row[key]=v));
-        const remove=make("button",{type:"button",className:"btn secondary",text:"移除此行","aria-label":"移除第 "+(index+1)+" 行"});
+        for(const [key,title,items] of columns) fields.append(key==="filename" ? make("div",{className:"office-task-filename office-task-wide",text:row[key]||"请先选择附件"}) : items ? selectField(key,title,items(),row) : input(title,row[key],v=>row[key]=v));
+        const remove=make("button",{type:"button",className:"office-task-remove",text:"移除","aria-label":"移除第 "+(index+1)+" 行"});
         remove.onclick=()=>{action[key].splice(index,1);changed();render();};
-        fields.append(remove);return fields;
+        const heading=make("div",{className:"office-task-row-heading"},make("span",{text:"第 "+(index+1)+" 项"}),remove);
+        return make("div",{className:"office-task-entry"},heading,fields);
       }));
+      if(!action[key].length)list.append(make("p",{className:"office-task-empty",text:key==="files"?"选择附件后，在这里指定保存位置。":"暂无名单，点击下方添加，或在聊天中上传名单文件。"}));
     };
     const add=make("button",{type:"button",className:"btn secondary",text:"添加一行"});
     add.onclick=()=>{action[key].push({});changed();render();};
-    render();section.append(list,add);return section;
+    render();section.append(counter,list,add);return section;
   }
   function render() {
     body.replaceChildren();
     const type=action.type;
+    title.textContent=OFFICE_CARD_LABELS[type]||"选择操作";
+    host.dataset.action=type;
     if(["send_notifications","delete_students","advance_students","reset_passwords","list_students"].includes(type)) body.append(scope());
     if(type==="send_notifications") body.append(input("通知标题",action.title,v=>action.title=v,"text",true),input("通知正文",action.content,v=>action.content=v,"textarea",true));
     if(["reset_password","set_monitor","list_submissions"].includes(type)) body.append(selectField("student","学生",students(),action,type==="list_submissions"?"全部可管理学生":"请选择学生"));
@@ -131,7 +140,7 @@ export function officeCardEditor({ draft, catalog, files = [], make, post, onPla
   submit.onclick=async()=>{
     if(sending)return;
     const version=revision;
-    sending=true;submit.disabled=true;feedback.textContent="正在校验范围与内容…";
+    sending=true;submit.disabled=true;submit.textContent="正在校验…";feedback.textContent="正在校验范围与内容…";
     try {
       const payload=structuredClone(action);
       if(payload.type==="set_deadline") {Object.assign(payload,payload.audience);delete payload.audience;}
@@ -139,13 +148,19 @@ export function officeCardEditor({ draft, catalog, files = [], make, post, onPla
       if(!alive() || version!==revision)return;
       if(result.validationErrors) {feedback.textContent=result.validationErrors.join("\n");feedback.classList.add("has-error");return;}
       feedback.classList.remove("has-error");feedback.textContent="";
-      preview.replaceChildren(make("p",{className:"office-task-preview",text:result.plan?.preview||result.answer}));
-      if(result.plan) onPlan(preview,result.plan,attachments.slice(),locked=>{
-        host.querySelectorAll("input,select,textarea,button").forEach(control=>control.disabled=locked);
-      });
+      preview.replaceChildren(make("h4",{text:result.plan?"执行预览":"查询结果"}),make("p",{className:"office-task-preview",text:result.plan?.preview||result.answer}));
+      if(result.plan) {
+        sync("prepared");
+        onPlan(preview,result.plan,attachments.slice(),locked=>{
+          host.querySelectorAll("input,select,textarea,button").forEach(control=>control.disabled=locked);
+        },state=>sync(state));
+      }
     } catch(error) {if(alive() && version===revision)feedback.textContent=onError(error);}
-    finally {sending=false;submit.disabled=false;}
+    finally {sending=false;submit.disabled=false;submit.textContent="生成执行预览";}
   };
-  host.append(make("h3",{text:"核对操作"}),typePicker,body,make("p",{className:"office-task-hint",text:"先核对执行预览，再确认执行。修改选项后需要重新生成预览。"}),feedback,submit,preview);
-  render();return host;
+  const switcher=make("details",{className:"office-task-switch"},make("summary",{text:"更换操作"}),typePicker);
+  if(!action.type)switcher.open=true;
+  host.append(make("header",{className:"office-task-heading"},title,status),switcher,body,
+    make("div",{className:"office-task-footer"},make("p",{className:"office-task-hint",text:"核对范围与内容后生成预览，确认才会执行。"}),submit),feedback,preview);
+  render();sync("editing");return host;
 }
