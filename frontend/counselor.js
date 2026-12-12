@@ -19,7 +19,7 @@ export async function counselorWorkspace(shell, data, ui) {
   profile.classList.add("counselor-profile");
   const selected = new Set();
   const detail = make("div", { className: "counselor-student-detail" });
-  const summary = make("p", { className: "small muted" });
+  const summary = make("p", { className: "small muted counselor-record-count", role: "status" });
   const search = field("搜索姓名或学号", "studentSearch", "search", false, "");
   search.classList.add("counselor-search");
   const searchInput = search.querySelector("input");
@@ -232,7 +232,7 @@ export async function counselorWorkspace(shell, data, ui) {
     } else { studentInput.value = ""; detail.replaceChildren(); }
   });
   updateChoices();
-  const records = panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" })), summary,
+  const records = panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" }), summary),
     make("div", { className: "form-grid counselor-filters" }, search, major, cls, student), batch);
   records.classList.add("counselor-records");
   shell.replaceChildren(pageHead("COUNSELOR", title, "管理本年级学生档案与培养进度。", greeting()),
