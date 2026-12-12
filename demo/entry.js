@@ -1,3 +1,5 @@
+import { authStory } from "../frontend/auth-story.js";
+
 const nativeFetch=window.fetch.bind(window);
 const sandbox=new Worker("/demo-worker.js");
 const pending=new Map();
@@ -38,21 +40,20 @@ const controls=element("div","demo-banner-actions");
 const roleLabel=element("span","demo-current-role","请选择身份");
 const switcher=element("button","demo-switch","切换身份");switcher.type="button";
 controls.append(roleLabel,switcher); banner.append(bannerText,controls); document.body.prepend(banner);
-const chooser=element("section","demo-chooser");
-const intro=element("div","demo-intro");
-intro.append(element("h1","","先选一个身份，\n看看系统怎么工作。"),element("p","","无需账号或密码。你可以查看培养档案、体验材料提交，或进入工作台试试管理操作。"));
-const roleList=element("div","demo-roles");
+const chooser=element("section","main demo-chooser");
+const layout=element("div","auth-layout");
+const card=element("section","panel auth-card");
+const roleList=element("div","auth-form demo-login-options");
 const roles=[
-  ["admin","超级管理员","查看全局工作台，管理组织架构、账号和资料。"],
-  ["counselor","辅导员","管理本年级学生，体验材料审阅和办公助理。"],
-  ["student","学生","查看自己的发展档案，提交材料、阅读通知。"]
+  ["admin","超级管理员"],
+  ["counselor","辅导员"],
+  ["student","学生"]
 ];
 let loaded=false, finishFirst;
 const firstChoice=new Promise(resolve=>{finishFirst=resolve;});
 const status=element("p","demo-loading");status.setAttribute("role","status");
-for(const [role,title,description] of roles){
-  const button=element("button","demo-role");button.type="button";
-  button.append(element("strong","",title),element("span","",description),element("span","demo-enter","以此身份体验 →"));
+for(const [role,title] of roles){
+  const button=element("button","btn demo-role",title+"登录");button.type="button";
   button.addEventListener("click",async()=>{
     for(const item of roleList.querySelectorAll("button")) item.disabled=true;
     status.textContent="正在准备本页演示环境…";
@@ -68,9 +69,11 @@ for(const [role,title,description] of roles){
   });
   roleList.append(button);
 }
-const note=element("p","demo-note","助手为本地模拟回答，不连接 DeepSeek。请勿上传真实学生信息；需要办理正式业务，请访问 cauc.pw。");
-chooser.append(intro,roleList,status,note); document.querySelector(".site-header").after(chooser);
-function showRoles(){chooser.hidden=false;document.body.classList.add("demo-choosing");chooser.querySelector("button")?.focus();}
+const note=element("p","auth-switch demo-note","仅供演示，刷新后清空。助手为本地模拟回答。");
+card.append(element("span","auth-status","演示访问"),element("h1","page-title","登录"),element("p","auth-help","无需账号和密码，选择一个身份即可进入。"),roleList,note);
+roleList.append(status);
+layout.append(authStory(),card);chooser.append(layout); document.querySelector(".site-header").after(chooser);
+function showRoles(){chooser.hidden=false;document.body.classList.add("demo-choosing");document.body.dataset.surface="entry";document.body.dataset.page="login";}
 switcher.addEventListener("click",showRoles);
 showRoles();
 

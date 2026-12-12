@@ -11,6 +11,7 @@ import { updateWatermark, watermarkInspector } from "./watermark.js";
 import { counselorWorkspace } from "./counselor.js";
 import { mentorErrorText } from "../mentor-errors.js";
 import { typeReplyHtml } from "./typed-reply.js";
+import { authStory } from "./auth-story.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -485,13 +486,7 @@ function accountForm(title, includeInvite = false, includeBootstrap = false) {
       make("span", { text: includeInvite ? "已有账号？" : "辅导员收到了邀请码？" }),
       button(includeInvite ? "返回登录" : "辅导员注册", () => navigate(includeInvite ? "login" : "register"), "linklike")));
   card.classList.add("auth-card");
-  const story = make("div", { className: "auth-story" },
-    make("div", { className: "auth-story-copy" },
-      make("span", { className: "story-intro", text: "中国民航大学 / 培养流程" }),
-      make("h1", {}, "党员发展计划", make("br"), "辅助系统"),
-      p("在这里统一查看培养进度、材料清单和站内通知")),
-    make("ol", { className: "stage-strip", "aria-label": "培养流程的五个阶段" },
-      ["申请入党", "积极分子培养", "发展对象考察", "接收预备党员", "培养考察与转正"].map(name => make("li", { text: name }))));
+  const story = authStory();
   return make("div", { className: "auth-layout" }, story, card);
 }
 function login() { return accountForm("登录"); }
