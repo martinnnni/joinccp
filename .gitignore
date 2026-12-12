@@ -1,5 +1,6 @@
 node_modules/
 public/app.js
+public-demo/
 public/pdf.min.js
 public/pdf.worker.min.js
 public/ocr/

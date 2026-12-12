@@ -1,10 +1,21 @@
 import JSZip from "jszip";
 import officialForms from "../official-forms.json";
-import { extractReviewText } from "./file-text.js";
+import { extractReviewText, DocumentInputError } from "./file-text.js";
 import { extractRosterText, readStructuredStudentRoster } from "./roster.js";
 import { deriveVerifier } from "./pbkdf2.js";
 import { fileExtension, materialAccept, maxBatchBytes, maxFileBytes, normalizedAttachment, officeAccept, uploadType } from "../upload-types.js";
 import { decodeImage, processImage, rotateScan, validCrop } from "./scan.js";
+import { jpegToPdf } from "./pdf-write.js";
+import { expandZip, ZipInputError } from "./zip.js";
+import { updateWatermark, watermarkInspector } from "./watermark.js";
+import { counselorWorkspace } from "./counselor.js";
+import { mentorErrorText, mentorActionErrorText } from "../mentor-errors.js";
+import { studentConversationReply } from "../mentor-actions.js";
+import { typeReplyHtml } from "./typed-reply.js";
+import { authStory } from "./auth-story.js";
+import { hierarchyWorkspace } from "./hierarchy.js";
+import { officeCardEditor } from "./office-card.js";
+import { officeContextSnapshot, officeHistoryWindow, isOfficeCancellation } from "../office-context.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -12,6 +23,7 @@ let me = null;
 let config = null;
 let mentorHistory = [];
 let mentorEpoch = 0;
+let mentorConversationId = "";
 const make = (tag, props = {}, ...children) => {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
@@ -27,28 +39,58 @@ const make = (tag, props = {}, ...children) => {
   return node;
 };
 const mentorTitle = () => (me && (me.role === "counselor" || me.role === "admin")) ? "办公助理" : "成长导师";
-const mentorErrorText = (code, message) => "错误代码 " + code + "：" + message + "。请将错误代码报告给你的导员和支持部门。";
-const renderMarkdown = src => {
-  const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const inline = s => {
-    s = esc(s);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
-      '<a href="' + url.replace(/"/g, "&quot;") + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
-    return s;
-  };
+const agentRouteLabel = route => ({ profile: "我的档案", forms: "资料下载", check: "材料提交", notifications: "通知中心" })[route] || route;
+// 白名单域名才允许在助手回复中渲染为可点击外链，防止间接提示词注入诱导点击钓鱼链接。
+const trustedLinkUrl = raw => {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    const host = parsed.hostname.toLowerCase();
+    const allowed = host === "cauc.pw" || host === "joinccp.martinzhang.asia" || host === "cauc.edu.cn" || host.endsWith(".cauc.edu.cn") || (typeof location !== "undefined" && host === location.hostname.toLowerCase());
+    return allowed ? parsed.href : null;
+  } catch { return null; }
+};
+const appendInlineNodes = (parent, text) => {
+  const token = /`([^`]+)`|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let last = 0, match;
+  while ((match = token.exec(text)) !== null) {
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    if (match[1] !== undefined) {
+      parent.append(make("code", { text: match[1] }));
+    } else if (match[2] !== undefined) {
+      parent.append(make("strong", {}, make("em", { text: match[2] })));
+    } else if (match[3] !== undefined) {
+      parent.append(make("strong", { text: match[3] }));
+    } else if (match[4] !== undefined) {
+      parent.append(make("em", { text: match[4] }));
+    } else if (match[5] !== undefined && match[6] !== undefined) {
+      const safeHref = trustedLinkUrl(match[6]);
+      if (safeHref) parent.append(make("a", { href: safeHref, target: "_blank", rel: "noopener noreferrer", text: match[5] }));
+      else parent.append(document.createTextNode(match[5] + "（" + match[6] + "）"));
+    }
+    last = token.lastIndex;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+};
+const renderMarkdownFragment = src => {
+  const frag = document.createDocumentFragment();
   const lines = String(src ?? "").split("\n");
-  let out = "";
   let inCode = false, codeBuf = [];
-  let list = null, para = [];
-  const closeList = () => { if (list) { out += "</" + list + ">"; list = null; } };
-  const flushPara = () => { if (para.length) { out += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
+  let listEl = null, listType = null, para = [];
+  const closeList = () => { if (listEl) { frag.append(listEl); listEl = null; listType = null; } };
+  const flushPara = () => {
+    if (!para.length) return;
+    const pEl = document.createElement("p");
+    para.forEach((line, index) => {
+      if (index > 0) pEl.append(document.createElement("br"));
+      appendInlineNodes(pEl, line);
+    });
+    frag.append(pEl);
+    para = [];
+  };
   for (const line of lines) {
     if (/^\s*```/.test(line)) {
-      if (inCode) { out += "<pre><code>" + esc(codeBuf.join("\n")) + "</code></pre>"; codeBuf = []; inCode = false; }
+      if (inCode) { frag.append(make("pre", {}, make("code", { text: codeBuf.join("\n") }))); codeBuf = []; inCode = false; }
       else { inCode = true; codeBuf = []; closeList(); flushPara(); }
       continue;
     }
@@ -57,31 +99,60 @@ const renderMarkdown = src => {
     const ol = line.match(/^\s*\d+[.)]\s+(.*)/);
     if (ul) {
       flushPara();
-      if (list !== "ul") { closeList(); list = "ul"; out += "<ul>"; }
-      out += "<li>" + inline(ul[1]) + "</li>";
+      if (listType !== "ul") { closeList(); listType = "ul"; listEl = document.createElement("ul"); }
+      const li = document.createElement("li");
+      appendInlineNodes(li, ul[1]);
+      listEl.append(li);
       continue;
     }
     if (ol) {
       flushPara();
-      if (list !== "ol") { closeList(); list = "ol"; out += "<ol>"; }
-      out += "<li>" + inline(ol[1]) + "</li>";
+      if (listType !== "ol") { closeList(); listType = "ol"; listEl = document.createElement("ol"); }
+      const li = document.createElement("li");
+      appendInlineNodes(li, ol[1]);
+      listEl.append(li);
       continue;
     }
     closeList();
     if (/^\s*$/.test(line)) { flushPara(); continue; }
     const hh = line.match(/^(#{1,6})\s+(.*)/);
-    if (hh) { flushPara(); out += "<h" + hh[1].length + ">" + inline(hh[2]) + "</h" + hh[1].length + ">"; continue; }
+    if (hh) {
+      flushPara();
+      const hEl = document.createElement("h" + hh[1].length);
+      appendInlineNodes(hEl, hh[2]);
+      frag.append(hEl);
+      continue;
+    }
     para.push(line);
   }
   closeList(); flushPara();
-  if (inCode) out += "<pre><code>" + esc(codeBuf.join("\n")) + "</code></pre>";
-  return out;
+  if (inCode) frag.append(make("pre", {}, make("code", { text: codeBuf.join("\n") })));
+  return frag;
 };
-const h = text => make("h1", { className: "page-title", text });
+const renderMarkdown = src => {
+  const box = document.createElement("div");
+  box.append(renderMarkdownFragment(src));
+  return box.innerHTML;
+};
+const h = (text, cls = "page-title") => make("h1", { className: cls, text });
 const p = text => make("p", { text });
 const panel = (...children) => make("section", { className: "panel" }, children);
-const pageHead = (code, title, description = "") => make("div", { className: "page-head" },
-  make("div", {}, h(title), description ? p(description) : null));
+const pageHead = (code, title, description = "", greeting = null, titleClass = "") => make("div", { className: "page-head" },
+  make("div", {}, typeof title === "string" ? h(title, titleClass) : title, description ? p(description) : null), greeting);
+const dayPart = () => {
+  const h = new Date().getHours();
+  return h >= 5 && h < 9 ? "早晨" : h >= 9 && h < 12 ? "上午" : h >= 12 && h < 14 ? "中午" : h >= 14 && h < 18 ? "下午" : "晚上";
+};
+const greetingClock = (greetText, extra = null) => {
+  const clock = make("span", { className: "greeting-clock" });
+  const el = make("div", { className: "page-head-greeting" },
+    make("div", { className: "greeting-row" }, make("span", { className: "greeting-title", text: greetText }), clock),
+    ...(extra ? [extra] : []));
+  const tick = () => { clock.textContent = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date()); };
+  tick();
+  const timer = setInterval(() => { if (el.isConnected) tick(); else clearInterval(timer); }, 1000);
+  return el;
+};
 const metric = (label, value, note = "", accent = false) => make("div", { className: "metric" },
   make("span", { className: "metric-label", text: label }),
   make("strong", { className: "metric-value" + (accent ? " accent" : ""), text: value }),
@@ -122,6 +193,7 @@ async function api(path, options = {}) {
   if (!response.ok || !data.ok) {
     const error = new Error(data.error || "请求失败");
     if (data.code) error.code = data.code;
+    error.status = response.status;
     throw error;
   }
   return data;
@@ -176,7 +248,12 @@ function uploadWithProgress(path, body, status) {
       let result;
       try { result = JSON.parse(request.responseText); } catch {}
       if (request.status >= 200 && request.status < 300 && result?.ok) resolve(result);
-      else reject(new Error(result?.error || "保存失败，请重试"));
+      else {
+        const error = new Error(result?.error || "保存失败，请重试");
+        error.code = result?.code;
+        error.status = request.status;
+        reject(error);
+      }
     };
     request.onerror = request.ontimeout = request.onabort = () => reject(new Error("连接中断，请重试"));
     status.textContent = "正在上传…";
@@ -189,6 +266,61 @@ function displayTime(value) {
   return Number.isNaN(+date) ? value : date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 }
 function formData(form) { return Object.fromEntries(new FormData(form)); }
+let activeMaterialMenu = null;
+function materialActionMenu(actions, name) {
+  const items = actions.filter(Boolean);
+  if (!items.length) return make("span", { className: "material-no-actions", text: "—", "aria-label": "暂无可用操作" });
+  const trigger = make("button", { type: "button", className: "material-action-trigger", text: "操作", "aria-label": "操作：" + name, "aria-expanded": "false" });
+  const popup = make("div", { className: "material-action-menu", hidden: "", "aria-label": name + "的操作" }, items);
+  popup.id = "material-actions-" + randomHex(6);
+  trigger.setAttribute("aria-controls", popup.id);
+  const wrapper = make("div", { className: "material-actions" }, trigger, popup);
+  const nativePopover = typeof popup.showPopover === "function";
+  if (nativePopover) popup.setAttribute("popover", "auto");
+  const close = (restoreFocus = false) => {
+    if (nativePopover && popup.matches(":popover-open")) popup.hidePopover();
+    popup.hidden = true; trigger.setAttribute("aria-expanded", "false");
+    if (activeMaterialMenu?.wrapper === wrapper) activeMaterialMenu = null;
+    if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true });
+  };
+  const reposition = () => {
+    if (!trigger.isConnected) { close(); return; }
+    const bounds = trigger.getBoundingClientRect();
+    const size = popup.getBoundingClientRect();
+    popup.style.left = Math.max(12, Math.min(bounds.right - size.width, innerWidth - size.width - 12)) + "px";
+    popup.style.top = (bounds.bottom + size.height + 6 <= innerHeight - 12 ? bounds.bottom + 6 : Math.max(12, bounds.top - size.height - 6)) + "px";
+  };
+  trigger.onclick = () => {
+    if (!popup.hidden) { close(); return; }
+    activeMaterialMenu?.close();
+    popup.hidden = false;
+    if (nativePopover) popup.showPopover();
+    reposition();
+    trigger.setAttribute("aria-expanded", "true");
+    activeMaterialMenu = { wrapper, popup, close, reposition };
+  };
+  trigger.onkeydown = event => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault(); if (popup.hidden) trigger.click(); items[0].focus();
+    }
+  };
+  popup.addEventListener("click", event => { if (event.target.closest("a, button")) close(); });
+  popup.addEventListener("toggle", event => { if (event.newState === "closed") close(); });
+  return wrapper;
+}
+document.addEventListener("pointerdown", event => {
+  if (activeMaterialMenu && !activeMaterialMenu.wrapper.contains(event.target)) activeMaterialMenu.close();
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && activeMaterialMenu) { event.preventDefault(); activeMaterialMenu.close(true); }
+});
+window.addEventListener("resize", () => activeMaterialMenu?.close());
+window.addEventListener("scroll", event => {
+  if (activeMaterialMenu && !activeMaterialMenu.popup.contains(event.target)) activeMaterialMenu.reposition();
+}, true);
+function submissionTime(label, value) {
+  return value ? make("div", { className: "submission-meta" }, make("span", { text: label }), make("time", { datetime: value, text: displayTime(value) })) : null;
+}
 function randomHex(size) {
   return Array.from(crypto.getRandomValues(new Uint8Array(size)), n => n.toString(16).padStart(2, "0")).join("");
 }
@@ -199,41 +331,91 @@ function recordActivity(event) {
   if (me && !me.must_change_password) post("/api/activity", { event }).catch(() => {});
 }
 let lastVisitedPage;
-function navigate(page) { location.hash = page; render(); }
+let pendingScroll = null;
+function navigate(page) {
+  if (location.hash === "#" + page) render();
+  else location.hash = page;
+}
 function nav() {
   navigation.replaceChildren();
   if (me) navigation.append(make("span", { className: "nav-label", text: me.role === "student" ? "学生工作区" : "党务工作区" }));
   const active = location.hash.slice(1) || (me ? me.role === "student" ? "profile" : "admin" : "login");
   const items = me?.must_change_password ? [["password", "设置新密码"]] : me ? (me.role === "student"
     ? [["profile", "我的档案"], ["forms", "资料下载"], ["check", "材料提交"], ...(me.is_monitor ? [["checks", "班级材料"]] : []), ["mentor", "成长导师"], ["notifications", "通知"]]
-    : [["admin", "工作台"], ["forms", "资料下载"], ["checks", "已提交文件"]])
+    : [["admin", "工作台"], ["forms", "资料下载"], ["checks", "已提交文件"], ["hierarchy", "管理体系"], ["recycle", "回收站"]])
     : (config?.initialized ? [] : [["bootstrap", "初始化"]]);
   const scroll = make("div", { className: "nav-scroll" });
   for (const [page, label] of items) {
     const link = make("a", { href: "#" + page, text: label, className: active === page ? "active" : "" });
+    if (page === "notifications" && unreadNotifications > 0) link.append(make("span", { className: "nav-badge", text: String(unreadNotifications), "aria-label": unreadNotifications + " 条未读通知" }));
     if (page === "mentor") link.addEventListener("click", event => { event.preventDefault(); openMentor(); });
     scroll.append(link);
   }
   navigation.append(scroll);
+  // 手机上导航横向滑动：把当前页签滚到可视区中央，避免“当前页”藏在屏幕外。
+  const current = scroll.querySelector("a.active");
+  if (current) requestAnimationFrame(() => {
+    if (scroll.scrollWidth <= scroll.clientWidth) return;
+    const offset = current.getBoundingClientRect().left - scroll.getBoundingClientRect().left;
+    scroll.scrollLeft += offset - (scroll.clientWidth - current.offsetWidth) / 2;
+  });
   if (me) {
     const logout = async () => { await post("/api/logout", {}); me = null; resetMentorPanel(); navigate("login"); };
     const profileMenu = make("details", { className: "nav-profile" },
       make("summary", { text: "个人资料", "aria-label": "个人资料菜单" }),
       make("div", { className: "nav-profile-menu" },
         make("div", { className: "nav-profile-name", text: me.name || me.username }),
-        ...(isStaffUser() && !me.must_change_password ? [
-          make("a", { href: "#operations", text: "操作记录" }),
-          make("a", { href: "#recycle", text: "回收站" })
-        ] : []),
+        make("a", { href: "#operations", text: "操作记录" }),
+        me.role === "admin" ? make("a", { href: "#watermark", text: "水印溯源" }) : null,
         make("a", { href: "#password", text: "修改密码" }),
-        button("登出", logout, "linklike")));
+        button("退出", logout, "linklike")));
     navigation.append(profileMenu);
   }
 }
 async function refreshMe() {
-  try { me = (await api("/api/me")).user; } catch { me = null; }
+  try { const data = await api("/api/me"); me = data.user; updateWatermark(data.watermark); }
+  catch { me = null; updateWatermark(null); }
+}
+let unreadNotifications = 0;
+async function refreshUnreadNotifications() {
+  if (!me || me.role !== "student" || me.must_change_password) { unreadNotifications = 0; return []; }
+  try {
+    const data = await api("/api/notifications");
+    const unread = data.notifications.filter(item => !item.is_read);
+    unreadNotifications = unread.length;
+    return unread;
+  } catch { unreadNotifications = 0; return []; }
+}
+function notificationPopup(unread) {
+  if (!unread.length) return;
+  const first = unread[0], more = unread.length - 1;
+  const dialog = make("dialog", { className: "scan-overlay-card notification-popup", "aria-label": "新通知" },
+    make("div", { className: "notice-popup-head" },
+      make("h2", { text: "通知" }),
+      make("button", { type: "button", className: "notice-popup-close", "aria-label": "关闭", onclick: () => dialog.close() }, "×")));
+  const body = make("div", { className: "notice-popup-body" },
+    make("p", { className: "notice-popup-title", text: first.title }),
+    p(first.content),
+    more > 0 ? p("另有 " + more + " 条未读通知，可在通知中心查看。") : null);
+  const detail = button("详情", () => { dialog.close(); navigate("notifications"); }, "secondary");
+  const markRead = button("标为已读", async () => {
+    markRead.disabled = true;
+    try {
+      for (const item of unread) await post("/api/notifications/" + item.id + "/read", {});
+      unreadNotifications = 0;
+      nav();
+      dialog.close();
+    } catch (error) { markRead.disabled = false; }
+  });
+  dialog.append(body, make("div", { className: "upload-actions" }, detail, markRead));
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 function render() {
+  if (!me) updateWatermark(null);
+  const prevPage = document.body.dataset.page;
+  const scrollY = window.scrollY;
   document.body.dataset.surface = me ? "workspace" : "entry";
   document.body.dataset.role = me?.role || "guest";
   const fabLabel = document.querySelector("#mentorFab .mentor-fab-label");
@@ -253,14 +435,17 @@ function render() {
   else if (me.must_change_password) root.replaceChildren(passwordPage());
   else if (page === "password") root.replaceChildren(passwordPage());
   else if (page === "forms") root.replaceChildren(formsPage());
+  else if (page === "watermark" && me.role === "admin") root.replaceChildren(watermarkInspector({ make, post }));
   else if (page === "checks" && me.role === "student" && me.is_monitor) root.replaceChildren(checksPage(true));
   else if (me.role === "student") root.replaceChildren(
-    page === "check" ? checkPage() : page === "mentor" ? mentorPage() : page === "notifications" ? notificationsPage() : profilePage());
-  else root.replaceChildren(page === "checks" ? checksPage() : ["operations", "recycle"].includes(page) ? recordsPage(page) : adminPage());
+    page === "check" ? checkPage() : page === "mentor" ? mentorPage() : page === "notifications" ? notificationsPage() : page === "operations" ? recordsPage("operations") : profilePage());
+  else root.replaceChildren(page === "checks" ? checksPage() : page === "hierarchy" ? hierarchyPage() : ["operations", "recycle"].includes(page) ? recordsPage(page) : adminPage());
   if (operationFeedback) {
     root.prepend(make("p", { className: "form-feedback operation-result", role: "status", "data-kind": "success", text: operationFeedback }));
     operationFeedback = "";
   }
+  pendingScroll = prevPage === page ? scrollY : null;
+  if (pendingScroll !== null) window.scrollTo(0, pendingScroll);
 }
 function accountForm(title, includeInvite = false, includeBootstrap = false) {
   const registrationFields = includeInvite ? make("div", { className: "form-grid" },
@@ -289,7 +474,9 @@ function accountForm(title, includeInvite = false, includeBootstrap = false) {
       config = await api("/api/config");
       await refreshMe();
       resetMentorPanel();
+      const unread = me?.role === "student" && !me.must_change_password ? await refreshUnreadNotifications() : [];
       navigate(me?.must_change_password ? "password" : me?.role === "student" ? "profile" : "admin");
+      if (unread.length) notificationPopup(unread);
     } catch (error) { feedback(form, error.message); }
     finally { release(); }
   });
@@ -303,23 +490,7 @@ function accountForm(title, includeInvite = false, includeBootstrap = false) {
       make("span", { text: includeInvite ? "已有账号？" : "辅导员收到了邀请码？" }),
       button(includeInvite ? "返回登录" : "辅导员注册", () => navigate(includeInvite ? "login" : "register"), "linklike")));
   card.classList.add("auth-card");
-  const story = make("div", { className: "auth-story" },
-    make("div", { className: "orbit-field", "aria-hidden": "true" },
-      make("span", { className: "orbit-ring orbit-ring-one" }),
-      make("span", { className: "orbit-ring orbit-ring-two" }),
-      make("span", { className: "orbit-ring orbit-ring-three" }),
-      make("span", { className: "orbit-center" }),
-      make("span", { className: "orbit-node orbit-node-one" }),
-      make("span", { className: "orbit-node orbit-node-two" }),
-      make("span", { className: "orbit-node orbit-node-three" }),
-      make("span", { className: "orbit-node orbit-node-four" }),
-      make("span", { className: "orbit-node orbit-node-five" })),
-    make("div", { className: "auth-story-copy" },
-      make("span", { className: "story-intro", text: "中国民航大学 / 培养流程" }),
-      make("h1", {}, "党员发展计划", make("br"), "辅助系统"),
-      p("在这里统一查看培养进度、材料清单和站内通知")),
-    make("ol", { className: "stage-strip", "aria-label": "培养流程的五个阶段" },
-      ["申请入党", "积极分子培养", "发展对象考察", "接收预备党员", "培养考察与转正"].map(name => make("li", { text: name }))));
+  const story = authStory();
   return make("div", { className: "auth-layout" }, story, card);
 }
 function login() { return accountForm("登录"); }
@@ -361,14 +532,14 @@ function recordsPage(page) {
   const description = recycle ? "恢复已移除的账号及其档案。" : "查询访问、提交及后台操作，时间使用北京时间。";
   const body = make("div");
   const rows = make("tbody");
-  const columns = recycle ? ["账号", "角色", "班级", "移除时间", "操作"] : ["时间", "操作者", "操作", "HTTP 状态", "对象编号"];
+  const columns = recycle ? ["账号", "角色", "班级", "移除时间", "操作"] : ["时间", "操作者", "操作", "IP", "对象"];
   const table = tableWrap(make("table", { className: "data" }, make("thead", {}, make("tr", {}, columns.map(text => make("th", { text })))), rows));
   let cursor = "";
   const more = button("加载更多", load, "secondary");
   async function load() {
     const release = busy(body);
     try {
-      const data = await api("/api/admin/" + (recycle ? "recycle" : "operation-logs" + (cursor ? "?before=" + cursor : "")));
+      const data = await api(recycle ? "/api/admin/recycle" : (me?.role === "student" ? "/api/my/operation-logs" : "/api/admin/operation-logs") + (cursor ? "?before=" + cursor : ""));
       const items = recycle ? data.accounts : data.logs;
       if (!cursor) rows.replaceChildren();
       for (const item of items) {
@@ -382,17 +553,25 @@ function recordsPage(page) {
         ] : [
           displayTime(item.occurred_at), item.actor_name || item.actor_role || "访客",
           ({
+            login: "登录", view_student_materials: "查看学生材料状态", login_failed: "登录失败", change_password: "修改密码",
+            submit_check: "提交材料", withdraw_check: "撤销材料", download_check: "下载学生材料",
+            download_form: "下载表格", upload_form: "上传表格", monitor_approve: "学生管理员初审",
+            set_deadline: "设置截止时间", office_execute: "执行办公助理任务",
+            bulk_advance: "批量推进阶段", bulk_review: "批量审阅材料", send_notifications: "发送站内通知",
+            create_invites: "生成辅导员邀请码", create_student: "新增学生", create_counselor: "新增辅导员",
+            update_student_profile: "更新学生档案", update_student_node: "更新培养节点", update_student_material: "更新材料状态",
+            set_monitor: "设置学生管理员", watermark_lookup: "核验追踪水印",
             archive_student: "学生移入回收站", archive_counselor: "辅导员移入回收站", restore_account: "恢复账号",
             view_profile: "查看培养档案", view_check: "打开材料提交", view_checks: "查看审阅队列",
             view_forms: "打开资料下载", view_notifications: "查看通知", view_admin: "打开工作台",
             view_operations: "查看操作记录", view_recycle: "打开回收站", view_password: "打开密码设置",
             open_mentor: "打开助理", scan_crop: "生成扫描预览", scan_rotate: "旋转扫描页",
-            scan_mode: "调整扫描效果", scan_use: "采用扫描件", scan_ocr: "发起本机文字识别",
+            scan_mode: "调整扫描效果", scan_use: "采用扫描件", scan_ocr: "发起本机文字识别", scan_pdf: "扫描件转成 PDF", scan_camera: "网页内拍照",
             roster_edit: "修改名单行", roster_remove: "移除名单行", preview_submission: "预览提交材料",
             dialog_confirm: "确认操作", dialog_cancel: "取消操作", download_official_form: "下载公开表格",
             daily_reminders: "执行定时提醒"
           })[item.action] || item.method + " " + item.action,
-          String(item.status), item.targets || "—"
+          item.ip || "—", item.targets || "—"
         ];
         rows.append(make("tr", {}, cells.map(value => make("td", {}, value))));
       }
@@ -409,7 +588,17 @@ function recordsPage(page) {
 }
 
 function profilePage() {
-  const shell = make("div", { className: "view view-profile" }, pageHead("STUDENT / OVERVIEW", "我的档案", "查看当前培养阶段、下一步节点和材料完成情况。"), notice("正在读取档案…"));
+  const profileTitle = () => make("h1", { className: "page-title" }, make("span", { text: "我的发展档案" }));
+  const profileGreeting = extra => {
+    const greeting = greetingClock(dayPart() + "好！");
+    const row = greeting.querySelector(".greeting-row");
+    const box = extra || make("div", { className: "deadline-box" });
+    const details = make("div", { className: "deadline-details" }, ...box.childNodes);
+    box.replaceChildren(details, row);
+    greeting.append(box);
+    return greeting;
+  };
+  const shell = make("div", { className: "view view-profile" }, pageHead("STUDENT / OVERVIEW", profileTitle(), "在这里统一查看当前培养阶段、下一步节点和材料完成情况。", profileGreeting()), skeleton());
   (async () => { try {
     const data = await api("/api/profile");
     const profile = data.profile;
@@ -417,7 +606,8 @@ function profilePage() {
     const stageNumber = Math.max(1, stageOrder.indexOf(profile.current_stage_slug) + 1);
     const materialState = x => x.review_status === "退回修改" ? "退回修改" :
       x.review_status === "已通过" || x.status === "已通过" ? "已通过" :
-      x.review_status === "待审阅" ? x.monitor_approved ? "待辅导员审阅" : "待班长初审" : x.status || "未提交";
+      x.review_status === "待审阅" ? x.monitor_approved ? "待辅导员审阅" : "待学生管理员初审" :
+      x.status === "已交" ? "已提交" : "未提交";
     const done = data.materials.filter(x => materialState(x) === "已通过").length;
     const total = data.materials.length;
     const completion = total ? Math.round(done * 100 / total) : 0;
@@ -428,31 +618,66 @@ function profilePage() {
       p([data.college, data.major, data.className, profile.grade].filter(Boolean).join(" · ") || "学院/专业/班级未填"),
       make("div", { className: "progress-track" }, make("span", { style: "width:" + (stageNumber / 5 * 100) + "%" })),
       make("p", { className: "small", text: "培养流程 · 第 " + stageNumber + " / 5 阶段" }));
+    let deadlineTimer = null;
+    const deadlineEl = make("div", { className: "deadline-box" },
+      make("span", { className: "deadline-label", text: "即将截止" }),
+      make("p", { className: "deadline-text", text: "正在计算…" }));
+    const deadlineText = deadlineEl.querySelector(".deadline-text");
+    const deadlineFile = make("span", { className: "deadline-file" });
+    const deadlineRemaining = make("span", { className: "deadline-remaining" });
+    {
+      const parseDeadline = raw => {
+        const s = String(raw || "");
+        return s.includes(":") ? new Date(s.replace(" ", "T") + ":00+08:00") : new Date(s + "T23:59:59+08:00");
+      };
+      const upcoming = data.materials
+        .map(x => ({ ...x, dl: x.deadline ? parseDeadline(x.deadline) : null }))
+        .filter(x => x.dl && !Number.isNaN(+x.dl) && x.dl > new Date() && materialState(x) !== "已通过" && materialState(x) !== "退回修改")
+        .sort((a, b) => a.dl - b.dl);
+      if (upcoming.length) {
+        const next = upcoming[0];
+        deadlineFile.textContent = "待交材料：" + next.name;
+        deadlineText.replaceChildren(deadlineFile, deadlineRemaining);
+        const tick = () => {
+          if (deadlineTimer && !deadlineEl.isConnected) { clearInterval(deadlineTimer); return; }
+          const diff = next.dl - new Date();
+          if (diff <= 0) { deadlineRemaining.textContent = "已截止，请尽快提交"; clearInterval(deadlineTimer); return; }
+          const d = Math.floor(diff / 86400000), h = Math.floor(diff % 86400000 / 3600000), m = Math.floor(diff % 3600000 / 60000), s = Math.floor(diff % 60000 / 1000);
+          deadlineRemaining.replaceChildren("剩余 ", ...[d + " 天", h + " 小时", m + " 分", s + " 秒"].map(text => make("span", { className: "deadline-unit", text })));
+        };
+        tick();
+        deadlineTimer = setInterval(tick, 1000);
+      } else {
+        deadlineText.textContent = "暂时没有即将截止提交的文件。";
+      }
+    }
     const stats = make("div", { className: "metric-grid" },
       metric("当前阶段", data.stage?.name || "未开始", "培养进度", true),
       metric("当前节点", data.node?.name || "未设置", data.node?.duration_rule || "按计划推进"),
       metric("材料完成", done + " / " + total, "本阶段材料已通过 " + completion + "%"));
     const table = make("table", { className: "data" },
-      make("thead", {}, make("tr", {}, ["材料名称", "类别", "填写方式", "状态"].map(x => make("th", { text: x })))),
+      make("thead", {}, make("tr", {}, ["材料名称", "类别", "填写方式", "状态", "操作"].map(x => make("th", { text: x })))),
       make("tbody", {}, data.materials.map(item => make("tr", {},
         make("td", { text: item.name }),
         make("td", { text: ({ A: "档案材料", B: "流程表", C: "会议记录" })[item.category] || item.category }),
         make("td", { text: ({ red: "个人填写", blue: "组织审批", black: "支部填写" })[item.fill_method] || item.fill_method }),
-        make("td", {}, make("span", { className: "badge " + (materialState(item) === "已通过" ? "done" : "missing"), text: materialState(item) }),
-          item.checked_at ? make("div", { className: "small", text: "已提交 · " + displayTime(item.checked_at) }) : null,
-          item.reviewed_at ? make("div", { className: "small", text: "已审阅 · " + displayTime(item.reviewed_at) }) : null,
-          item.review_note ? make("div", { className: "small", text: "审阅说明：" + item.review_note }) : null,
-          item.checked_at ? make("details", { className: "submission-timeline" }, make("summary", { text: "提交历史" }),
-            make("ol", {}, (data.submissionHistory || []).filter(entry => entry.material_id === item.id).map(entry => make("li", {},
-              make("div", { className: "small", text: displayTime(entry.checked_at) + " · " + (entry.reviewed_at ? entry.review_status : "已提交") }),
-              entry.monitor_approved_at ? make("div", { className: "small", text: displayTime(entry.monitor_approved_at) + " · 班长初审通过" }) : null,
-              entry.review_note ? make("div", { className: "small", text: entry.review_note }) : null,
-              make("a", { className: "text-link small", href: "/api/checks/" + entry.id + "/file", text: "下载该版本" }))))) : null,
-          materialState(item) === "退回修改" ? make("a", { href: "#check", className: "text-link small", text: "修改后重新提交" }) : null)))));
+        make("td", { className: "status-cell" },
+          make("div", { className: "status-head" }, make("span", { className: "badge submission-status " + (materialState(item) === "已通过" ? "done" : "missing"), text: materialState(item) })),
+          submissionTime("已提交", item.checked_at),
+          submissionTime("已审阅", item.reviewed_at),
+          item.review_note ? make("p", { className: "submission-review-note", text: "审阅说明：" + item.review_note }) : null),
+        make("td", { className: "material-actions-cell" }, materialActionMenu([
+            item.checked_at && item.check_id ? make("a", { className: "material-action-item", href: "/api/checks/" + item.check_id + "/file", text: "下载文件" }) : null,
+            materialState(item) === "退回修改" ? make("a", { href: "#check", className: "material-action-item", text: "重新提交" }) : null,
+            item.review_status === "待审阅" && !item.viewed_at && item.check_id ? make("button", { type: "button", className: "material-action-item", text: "撤销重发", onclick: async event => {
+              const btn = event.currentTarget; btn.disabled = true; btn.textContent = "撤销中…";
+              try { await post("/api/checks/" + item.check_id + "/withdraw", {}); render(); }
+              catch (error) { btn.disabled = false; btn.textContent = "撤销重发"; alert(error.message); }
+            } }) : null], item.name))))));
     const materials = panel(make("div", { className: "panel-head" },
       make("h2", { text: "本阶段材料" }), make("span", { className: "small", text: "共 " + total + " 项" })),
       total ? tableWrap(table) : make("div", { className: "empty-state" }, make("strong", { text: "暂无材料" }), "此阶段尚未配置材料清单。"));
-    shell.replaceChildren(pageHead("STUDENT / OVERVIEW", "我的档案", "查看当前培养阶段、下一步节点和材料完成情况。"),
+    shell.replaceChildren(pageHead("STUDENT / OVERVIEW", profileTitle(), "在这里统一查看当前培养阶段、下一步节点和材料完成情况。", profileGreeting(deadlineEl)),
       summary, stats,
       ...(data.next ? [notice("下一步：" + data.next.name + "。请按计划准备相关材料。")] : []),
       materials);
@@ -460,8 +685,21 @@ function profilePage() {
   return shell;
 }
 
+const girlFrameCount = 8;
+let girlFramesReady = null;
+function preloadGirlFrames() {
+  if (!girlFramesReady) {
+    girlFramesReady = Promise.all(Array.from({ length: girlFrameCount }, (_, i) => {
+      const img = new Image();
+      img.decoding = "async";
+      img.src = "/girl/frame_" + i + ".webp";
+      return img.decode().catch(() => {});
+    })).then(() => true);
+  }
+  return girlFramesReady;
+}
 function mentorGirl() {
-  for (let i = 1; i <= 7; i++) { const img = new Image(); img.src = "/girl/frame_" + i + ".webp"; }
+  preloadGirlFrames();
   return make("img", { src: "/girl/frame_0.webp", alt: "", className: "mentor-girl-img", draggable: "false" });
 }
 
@@ -515,13 +753,13 @@ function rosterEditor(initial, alive, onDone) {
         const controls = [...rosterForm.elements].filter(control => control !== confirm && !control.disabled);
         controls.forEach(control => { control.disabled = true; });
         try {
-          const outcome = await post("/api/office/execute", { planId: preview.plan.id });
+          const outcome = await post("/api/office/execute", { planId: preview.plan.id, jitToken: preview.plan.jitToken });
           if (draft.isConnected && alive()) { rosterForm.remove(); onDone(outcome.message); }
-        } catch (error) { confirm.disabled = false; feedback(rosterForm, error.message + "。可重新校验后再试。"); }
+        } catch (error) { confirm.disabled = error.status===409; feedback(rosterForm, mentorActionErrorText(error)); }
         finally { controls.forEach(control => { control.disabled = false; }); }
       });
       result.append(p(preview.plan.preview), confirm);
-    } catch (error) { feedback(rosterForm, error.message); }
+    } catch (error) { feedback(rosterForm, mentorErrorText(error)); }
     finally { release(); }
   });
   rosterForm.append(classSelect, list, make("button", { type: "submit", className: "secondary", text: "校验名单" }), result);
@@ -558,7 +796,7 @@ function mentorPage() {
     const appendMessage = item => {
       const row = make("div", { className: "mentor-row " + item.role });
       const msg = make("div", { className: "mentor-message" });
-      if (item.role === "assistant" && !staffAgent) msg.innerHTML = renderMarkdown(item.content || "");
+      if (item.role === "assistant") msg.replaceChildren(renderMarkdownFragment(item.content || ""));
       else msg.textContent = item.content || "";
       const body = make("div", { className: "mentor-bubble" }, msg);
       if (item.sources?.length) body.append(sourceView(item.sources));
@@ -569,32 +807,54 @@ function mentorPage() {
     let pendingOfficePlan = null;
     let pendingOfficeButton = null;
     let officeHistory = [];
+    let officeContext = null;
+    let officeSession = 0;
     let selectedFile = null;
     let selectedFiles = [];
     const fileInput = make("input", { type: "file", accept: ".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document", className: "mentor-file-input", "aria-label": "选择 Word DOCX 或 PDF 文件" });
     const attachment = make("div", { className: "mentor-attachment", hidden: "" });
-    const clearFile = () => { selectedFile = null; selectedFiles = []; fileInput.value = ""; attachment.hidden = true; attachment.replaceChildren(); textarea.required = true; };
+    let selectedFromZip = false;
+    const clearFile = () => { selectedFile = null; selectedFiles = []; selectedFromZip = false; fileInput.value = ""; attachment.hidden = true; attachment.replaceChildren(); textarea.required = true; };
     const attach = make("button", { type: "button", className: "mentor-attach", "aria-label": "上传 Word 或 PDF 文件", title: "上传 Word DOCX 或 PDF" }, icon("M8 12.5 14.5 6a3 3 0 0 1 4.2 4.2l-8.1 8.1a5 5 0 0 1-7.1-7.1l8.4-8.4", "附件"));
+    const acceptStaffFiles = (incoming, zipNote) => {
+      if (!incoming.length) { clearFile(); appendMessage({ role: "assistant", content: "没有可用的文件。支持 Word、PDF、图片及 Excel、CSV、TXT，也可直接上传包含这些文件的 ZIP 压缩包。" }); return; }
+      if (incoming.length > 30 || incoming.some(item => (!uploadType(item.name, true) && !/\.(csv|txt)$/i.test(item.name)) || item.size < 1 || item.size > maxFileBytes)) {
+        clearFile(); appendMessage({ role: "assistant", content: "请检查文件类型和大小：每份不能超过 10 MB，不能是空文件，一次最多选择 30 份。支持 Word、PDF、图片、Excel、CSV 和 TXT。" }); return;
+      }
+      if (incoming.reduce((total, item) => total + item.size, 0) > maxBatchBytes) {
+        clearFile(); appendMessage({ role: "assistant", content: "附件总大小超过 30 MB，请分批选择。" }); return;
+      }
+      if (new Set(incoming.map(item => item.name.toLowerCase())).size !== incoming.length) {
+        clearFile(); appendMessage({ role: "assistant", content: "有重名附件，请修改文件名后再选择，方便逐份指定归属。" }); return;
+      }
+      selectedFiles = incoming; textarea.required = false; attachment.hidden = false;
+      attachment.replaceChildren(make("span", { text: (zipNote ? zipNote + "：" : "") + incoming.map(item => item.name).join("、") }), button("移除", clearFile, "mentor-remove-attachment"));
+    };
     const acceptFile = file => {
       if (!file || (Array.isArray(file) && !file.length)) return;
       if (staffAgent) {
-        const incoming = (Array.isArray(file) ? file : [file]).map(item => normalizedAttachment(item, true));
-        if (incoming.length > 10 || incoming.some(item => (!uploadType(item.name, true) && !/\.(csv|txt)$/i.test(item.name)) || item.size < 1 || item.size > maxFileBytes)) {
-          clearFile(); appendMessage({ role: "assistant", content: "每次最多选择 10 份文件，每份最大 10 MB。支持 Word、PDF、图片及 Excel、CSV、TXT 名单。" }); return;
-        }
-        if (incoming.reduce((total, item) => total + item.size, 0) > maxBatchBytes) {
-          clearFile(); appendMessage({ role: "assistant", content: "这批附件超过 30 MB，请分批发送。" }); return;
-        }
-        if (new Set(incoming.map(item => item.name)).size !== incoming.length) {
-          clearFile(); appendMessage({ role: "assistant", content: "有多份附件同名，请改名或分批发送。" }); return;
-        }
-        selectedFiles = incoming; textarea.required = false; attachment.hidden = false;
-        attachment.replaceChildren(make("span", { text: incoming.map(item => item.name).join("、") }), button("移除", clearFile, "mentor-remove-attachment"));
+        const raw = Array.isArray(file) ? file : [file];
+        const zips = raw.filter(item => /\.zip$/i.test(item.name));
+        const rest = raw.filter(item => !/\.zip$/i.test(item.name)).map(item => normalizedAttachment(item, true));
+        if (!zips.length) { selectedFromZip = false; acceptStaffFiles(rest, null); return; }
+        attachment.hidden = false;
+        attachment.replaceChildren(make("span", { text: "正在解包压缩包…" }));
+        (async () => {
+          try {
+            const all = rest.slice(), skippedAll = [];
+            for (const item of zips) {
+              const { files, skipped } = await expandZip(item);
+              all.push(...files); skippedAll.push(...skipped);
+            }
+            selectedFromZip = true;
+            acceptStaffFiles(all, "已从压缩包解出 " + all.length + " 份文件" + (skippedAll.length ? "（跳过不支持：" + skippedAll.join("、") + "）" : ""));
+          } catch (error) { clearFile(); appendMessage({ role: "assistant", content: error instanceof ZipInputError ? error.message : mentorErrorText(error) }); }
+        })();
         return;
       }
       const allowed = /\.(docx|pdf)$/i;
       if (!allowed.test(file.name) || file.size > 10 * 1024 * 1024 || file.size < 1) {
-        clearFile(); appendMessage({ role: "assistant", content: "请上传不超过 10 MB 的 Word DOCX 或 PDF。旧版 .doc 请另存为 .docx。" }); return;
+        clearFile(); appendMessage({ role: "assistant", content: "文件检查请选择不超过 10 MB、非空的 Word DOCX 或 PDF。旧版 .doc 请先另存为 .docx；图片可到材料提交页面上传。" }); return;
       }
       selectedFile = file; textarea.required = false; attachment.hidden = false;
       attachment.replaceChildren(make("span", { text: file.name }), button("移除", clearFile, "mentor-remove-attachment"));
@@ -618,8 +878,21 @@ function mentorPage() {
       const offset = row.getBoundingClientRect().top - log.getBoundingClientRect().top;
       log.scrollTop += offset - padding - 10;
     };
+    const appendTypedReply = async (content, sources = []) => {
+      const row = appendMessage({ role: "assistant", content: "" });
+      focusReplyTop(row);
+      const finished = await typeReplyHtml(row.querySelector(".mentor-message"), renderMarkdown(content), {
+        alive, onProgress: () => focusReplyTop(row)
+      });
+      if (!finished) return null;
+      if (sources?.length) row.querySelector(".mentor-bubble").append(sourceView(sources));
+      focusReplyTop(row);
+      return row;
+    };
     const reset = () => {
       mentorHistory = []; officeHistory = []; pendingOfficePlan = null; pendingOfficeButton = null; userReading = false;
+      officeContext = null; officeSession++;
+      mentorConversationId = randomHex(16);
       log.replaceChildren(empty);
       textarea.value = ""; clearFile(); textarea.focus();
     };
@@ -631,35 +904,57 @@ function mentorPage() {
       make("div", { className: "mentor-sidebar-bottom" }, make("span", { text: "当前会话" }), make("strong", { text: me?.name || me?.username || "学生" })));
     const menu = make("details", { className: "mentor-mobile-menu" }, make("summary", { "aria-label": "打开工作区菜单" }, icon("M4 7h16 M4 12h16 M4 17h16", "菜单")), make("nav", { "aria-label": "学生工作区" }, navLinks()));
     const girlImg = mentorGirl();
-    let girlTimers = [];
+    let girlRaf = 0;
     const setGirlFrame = n => { girlImg.src = "/girl/frame_" + n + ".webp"; };
-    const clearGirlTimers = () => { girlTimers.forEach(clearTimeout); girlTimers = []; };
+    const stopGirl = () => { if (girlRaf) cancelAnimationFrame(girlRaf); girlRaf = 0; };
+    // 用 requestAnimationFrame 驱动帧动画：与显示器刷新同步，比 setTimeout 更可靠，
+    // 且帧图在 mentorGirl() 已预解码，低配机上不会因解码卡顿而看不到动画。
     const playGirlTyping = () => {
-      clearGirlTimers();
-      let i = 1;
-      const introDurs = [320, 300, 260, 240];
-      const step = () => {
-        if (i <= 4) { setGirlFrame(i); girlTimers.push(setTimeout(step, introDurs[i - 1])); i++; }
-        else { let t = 0; const loop = () => { setGirlFrame(5 + (t % 3)); t++; girlTimers.push(setTimeout(loop, 240)); }; loop(); }
+      stopGirl();
+      const start = performance.now();
+      const intro = [320, 300, 260, 240];
+      const loopDur = 240;
+      const step = now => {
+        const elapsed = now - start;
+        let frame;
+        let introTotal = 0;
+        for (let i = 0; i < 4; i++) { introTotal += intro[i]; if (elapsed < introTotal) { frame = 1 + i; break; } }
+        if (frame === undefined) frame = 5 + Math.floor(((elapsed - introTotal) / loopDur) % 3);
+        setGirlFrame(frame);
+        girlRaf = requestAnimationFrame(step);
       };
-      step();
+      girlRaf = requestAnimationFrame(step);
     };
     const playGirlBack = () => {
-      clearGirlTimers();
-      [4, 3, 2, 1, 0].forEach((n, idx) => { girlTimers.push(setTimeout(() => setGirlFrame(n), idx * 180)); });
+      stopGirl();
+      const start = performance.now();
+      const backDur = 180;
+      const step = now => {
+        const idx = Math.min(4, Math.floor((now - start) / backDur));
+        setGirlFrame(4 - idx);
+        if (idx < 4) girlRaf = requestAnimationFrame(step);
+      };
+      girlRaf = requestAnimationFrame(step);
     };
+    const collapseHero = make("button", { type: "button", className: "mentor-hero-close", "aria-label": "收起顶部", title: "收起顶部", text: "×" });
+    const expandHero = make("button", { type: "button", className: "mentor-hero-restore", "aria-label": "展开顶部", title: "展开顶部", text: "＋", hidden: "" });
+    const setHeroCollapsed = collapsed => { shell.classList.toggle("hero-collapsed", collapsed); expandHero.hidden = !collapsed; };
+    collapseHero.onclick = () => setHeroCollapsed(true);
+    expandHero.onclick = () => setHeroCollapsed(false);
     const hero = make("div", { className: "mentor-hero" },
       make("div", { className: "mentor-girl", "aria-hidden": "true" }, girlImg),
       make("div", { className: "mentor-titlebox" },
+        collapseHero,
         make("strong", { text: mentorTitle() }),
         make("span", { text: me ? "党员发展计划辅助系统" : "访客模式 · 登录后可知你的档案" })));
-    const header = make("header", { className: "mentor-topbar" }, make("div", { className: "mentor-topbar-left" }, menu, newChat()));
+    const header = make("header", { className: "mentor-topbar" },
+      make("div", { className: "mentor-topbar-left" }, menu, newChat(), expandHero));
     if (staffAgent) {
       fileInput.multiple = true;
       fileInput.accept = officeAccept;
       fileInput.setAttribute("aria-label", "选择办公任务文件");
       attach.setAttribute("aria-label", "选择办公任务文件");
-      attach.title = "选择最多 10 份文件";
+      attach.title = "选择最多 30 份文件，或包含文件的 ZIP 压缩包";
     }
     const content = make("div", { className: "mentor-content" }, log, form);
     shell.replaceChildren(aside, make("section", { className: "mentor-main", "aria-label": "成长导师" }, hero, header, content));
@@ -667,11 +962,70 @@ function mentorPage() {
     const resize = () => { textarea.style.height = "auto"; textarea.style.height = Math.min(textarea.scrollHeight, 176) + "px"; };
     textarea.addEventListener("input", resize);
     textarea.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
+    const mountOfficeConfirmation = (host, plan, files, lockCard = () => {}, setCardState = () => {}) => {
+      const planContext=officeContextSnapshot(officeContext), session=officeSession;
+      if (pendingOfficeButton) pendingOfficeButton.disabled = true;
+          pendingOfficePlan = plan.id;
+          const plannedFiles = files.slice();
+          const label = ["delete_students", "delete_counselors"].includes(plan.type) ? "移入回收站" :
+            plan.type === "send_notifications" ? "确认发送" : "确认执行";
+          const confirm = button(label, async () => {
+            if (pendingOfficePlan !== plan.id || confirm.disabled) return;
+            confirm.disabled = true;
+            lockCard(true);
+            const progress = appendMessage({ role: "assistant", content: "正在执行已确认的任务…" });
+            const releaseExecution = busy(form);
+            attach.disabled = true;
+            playGirlTyping(); scrollEnd();
+            try {
+              let outcome, temporaryPassword, passwordList;
+              if (plan.type === "reset_password") {
+                temporaryPassword = randomHex(12);
+                const newSalt = randomHex(16), newVerifier = await derive(temporaryPassword, newSalt);
+                outcome = await post("/api/office/execute", { planId: plan.id, jitToken: plan.jitToken, newSalt, newVerifier });
+              } else if (plan.type === "reset_passwords") {
+                passwordList = [];
+                const credentials = [];
+                for (const target of plan.targets) {
+                  const password = randomHex(12), newSalt = randomHex(16);
+                  credentials.push({studentNo:target.studentNo,newSalt,newVerifier:await derive(password,newSalt)});
+                  passwordList.push(target.name + "（" + target.studentNo + "）：" + password);
+                }
+                outcome = await post("/api/office/execute",{planId:plan.id,jitToken:plan.jitToken,credentials});
+              } else if (plan.type === "upload_forms" || plan.type === "upload_student_files") {
+                const body = new FormData();
+                body.append("planId", plan.id);
+                body.append("jitToken", plan.jitToken);
+                plannedFiles.forEach(file => body.append("file", file, file.name));
+                outcome = await api("/api/office/execute", { method: "POST", body });
+              } else outcome = await post("/api/office/execute", { planId: plan.id, jitToken: plan.jitToken });
+              if (!alive()) return;
+              if(session===officeSession) {
+                officeContext=officeContextSnapshot({...planContext,status:"executed"});
+                officeHistory=officeHistoryWindow([...officeHistory,{role:"assistant",content:"服务端执行结果："+outcome.message}]);
+                setCardState("executed");
+              }
+              progress.remove();
+              pendingOfficePlan = null;
+              pendingOfficeButton = null;
+              clearFile();
+              focusReplyTop(appendMessage({ role: "assistant", content: outcome.message + (temporaryPassword ? "\n\n本次临时密码（仅显示在此处）： " + temporaryPassword : "") + (passwordList ? "\n\n临时密码（请通过可信渠道交给对应学生）：\n" + passwordList.join("\n") : "") }));
+            } catch (error) {
+              if(session===officeSession)setCardState("failed");
+              progress.remove();
+              confirm.disabled = error.status===409;
+              if(error.status===409)pendingOfficePlan=null;
+              focusReplyTop(appendMessage({ role: "assistant", content: mentorActionErrorText(error) }));
+            } finally { lockCard(false); if (pendingOfficePlan !== plan.id) confirm.disabled = true; playGirlBack(); releaseExecution(); attach.disabled = false; }
+          }, "btn");
+          pendingOfficeButton = confirm;
+          host.append(confirm);
+    };
     const handleOfficeSubmit = async (question, files) => {
       if (!question && !files.length) return;
+      const session=officeSession;
+      const priorButton=pendingOfficeButton, priorPlan=pendingOfficePlan;
       if (pendingOfficeButton) pendingOfficeButton.disabled = true;
-      pendingOfficeButton = null;
-      pendingOfficePlan = null;
       userReading = false;
       if (log.contains(empty)) empty.remove();
       appendMessage({ role: "user", content: question + (files.length ? "\n附件：" + files.map(file => file.name).join("、") : "") });
@@ -682,8 +1036,9 @@ function mentorPage() {
       try {
         let documentText = "";
         let structuredRoster = null;
+        const cancelling=isOfficeCancellation(question);
         const task = [...officeHistory.filter(item => item.role === "user").slice(-2).map(item => item.content), question].join("\n");
-        if (files.length && !/归档|资料下载|上传.*表格/.test(question) &&
+        if (!cancelling && files.length && !/归档|资料下载|上传.*表格/.test(question) &&
           (/名单|登记|注册|添加辅导员|删除|群发|收件人|站内信|推进|审阅|更新|修改|导入/.test(task) ||
           files.every(file => /\.(xlsx|csv|txt)$/i.test(file.name)) && !/上传|归档|资料下载/.test(task))) {
           for (const file of files) {
@@ -702,118 +1057,130 @@ function mentorPage() {
         }
         const result = structuredRoster?.length
           ? { ...await post("/api/office/roster-preview", { rows: structuredRoster }), answer: "请逐行核对名单，选择班级后校验。" }
-          : await post("/api/office/plan", { question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistory.slice(-6) });
-        if (!alive()) return;
+          : await post("/api/office/plan", { editable: true, question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistoryWindow(officeHistory), context:officeContext });
+        if (!alive() || session!==officeSession) return;
+        if(result.cancelled) {
+          if(pendingOfficeButton)pendingOfficeButton.disabled=true;
+          officeContext=null;pendingOfficePlan=null;pendingOfficeButton=null;clearFile();
+          log.querySelectorAll(".office-task-card").forEach(card=>card.dispatchEvent(new Event("office-cancel")));
+          log.querySelectorAll(".office-roster input,.office-roster select,.office-roster button").forEach(control=>control.disabled=true);
+        }
+        else if(!result.draft && !result.roster && !result.plan && priorButton && pendingOfficePlan===priorPlan) priorButton.disabled=false;
+        if(result.draft || result.roster) {
+          if(pendingOfficeButton)pendingOfficeButton.disabled=true;
+          pendingOfficePlan=null;pendingOfficeButton=null;
+        }
         officeHistory.push({ role: "user", content: question }, { role: "assistant", content: result.answer });
+        officeHistory = officeHistoryWindow(officeHistory);
         loading.remove();
-        const row = appendMessage({ role: "assistant", content: result.answer + (result.plan ? "\n\n待确认操作\n" + result.plan.preview : "") });
+        const row = await appendTypedReply(result.answer + (result.plan ? "\n\n待确认操作\n" + result.plan.preview : ""));
+        if (!row || session!==officeSession) return;
         if (result.roster) row.querySelector(".mentor-bubble").append(rosterEditor(result.roster, alive, message => {
-          officeHistory = [];
+          officeHistory = officeHistoryWindow([...officeHistory,{role:"assistant",content:"服务端执行结果："+message}]);
+          officeContext=null;
           clearFile();
           focusReplyTop(appendMessage({ role: "assistant", content: message }));
         }));
-        if (result.plan) {
-          pendingOfficePlan = result.plan.id;
-          const plannedFiles = files.slice();
-          const label = ["delete_students", "delete_counselors"].includes(result.plan.type) ? "移入回收站" :
-            result.plan.type === "send_notifications" ? "确认发送" : "确认执行";
-          const confirm = button(label, async () => {
-            if (pendingOfficePlan !== result.plan.id || confirm.disabled) return;
-            confirm.disabled = true;
-            const progress = appendMessage({ role: "assistant", content: "正在执行已确认的任务…" });
-            const releaseExecution = busy(form);
-            attach.disabled = true;
-            playGirlTyping(); scrollEnd();
-            try {
-              let outcome, temporaryPassword;
-              if (result.plan.type === "reset_password") {
-                temporaryPassword = randomHex(12);
-                const newSalt = randomHex(16), newVerifier = await derive(temporaryPassword, newSalt);
-                outcome = await post("/api/office/execute", { planId: result.plan.id, newSalt, newVerifier });
-              } else if (result.plan.type === "upload_forms" || result.plan.type === "upload_student_files") {
-                const body = new FormData();
-                body.append("planId", result.plan.id);
-                plannedFiles.forEach(file => body.append("file", file, file.name));
-                outcome = await uploadWithProgress("/api/office/execute", body, progress.querySelector(".mentor-bubble") || progress);
-              } else outcome = await post("/api/office/execute", { planId: result.plan.id });
-              if (!alive()) return;
-              progress.remove();
-              pendingOfficePlan = null;
-              pendingOfficeButton = null;
-              officeHistory = [];
-              clearFile();
-              focusReplyTop(appendMessage({ role: "assistant", content: outcome.message + (temporaryPassword ? "\n\n本次临时密码（仅显示在此处）： " + temporaryPassword : "") }));
-            } catch (error) {
-              progress.remove();
-              confirm.disabled = false;
-              focusReplyTop(appendMessage({ role: "assistant", content: "执行未完成：" + error.message + "。请核对后重试。" }));
-            } finally { playGirlBack(); releaseExecution(); attach.disabled = false; }
-          }, "btn");
-          pendingOfficeButton = confirm;
-          row.querySelector(".mentor-bubble").append(confirm);
+        if (result.draft) {
+          row.classList.add("office-task-message");
+          row.querySelector(".mentor-bubble").append(officeCardEditor({
+          draft: result.draft, catalog: result.catalog, files, make, post, alive,
+          invalidate: () => { if (pendingOfficeButton) pendingOfficeButton.disabled = true; pendingOfficePlan = null; },
+          onContext: value => {if(session===officeSession)officeContext=officeContextSnapshot(value);},
+          onError: mentorErrorText, onPlan: mountOfficeConfirmation
+          }));
         }
+        if (result.plan) mountOfficeConfirmation(row.querySelector(".mentor-bubble"), result.plan, files);
         focusReplyTop(row);
-      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: error.message + "。请补充信息后重试。" })); }
+      } catch (error) {
+        if(session===officeSession && !isOfficeCancellation(question) && priorButton && pendingOfficePlan===priorPlan)priorButton.disabled=false;
+        loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
+      }
       finally { playGirlBack(); release(); attach.disabled = false; }
     };
     form.addEventListener("submit", async event => {
       event.preventDefault();
       const question = form.elements.question.value.trim();
       const file = selectedFile;
-      if (staffAgent) { await handleOfficeSubmit(question, selectedFiles); return; }
-      if (!file && question.length < 2) { textarea.setCustomValidity("请输入至少两个字的问题"); textarea.reportValidity(); textarea.setCustomValidity(""); return; }
+      if (staffAgent) {
+        const zipHint = selectedFromZip && !question ? "请把这批文件按培养阶段上传到资料下载专区" : question;
+        await handleOfficeSubmit(zipHint, selectedFiles); return;
+      }
+      if (!file && question.length < 2 && !(me?.role==="student" && studentConversationReply(question))) { textarea.setCustomValidity("请补充一下具体问题"); textarea.reportValidity(); textarea.setCustomValidity(""); return; }
       const release = busy(form);
       attach.disabled = true;
       const history = mentorHistory.slice(-6);
       userReading = false;
       if (log.contains(empty)) empty.remove();
-      const displayQuestion = file ? "检查文件：" + file.name + (question ? "\n" + question : "") : question;
+      const cancelling=isOfficeCancellation(question);
+      const submitIntent = !cancelling && /(提交|上传|交|归档|递交)/.test(question) && /(材料|文件|申请书|附件|思想汇报|自传|表)/.test(question);
+      const displayQuestion = cancelling ? question : file ? (submitIntent ? "提交文件" : "检查文件") + "：" + file.name + (question ? "\n" + question : "") : question;
       appendMessage({ role: "user", content: displayQuestion });
-      const loading = appendMessage({ role: "assistant", content: file ? "正在读取文档文字…" : status.enabled ? "正在思考…" : "正在检索…" });
+      const loading = appendMessage({ role: "assistant", content: cancelling ? "正在取消待确认操作…" : file ? (submitIntent ? "正在准备提交…" : "正在读取文档文字…") : status.enabled ? "正在思考…" : "正在检索…" });
       playGirlTyping();
       textarea.value = ""; textarea.blur(); resize(); scrollEnd();
       try {
         let result;
-        if (file) {
-          const text = await extractReviewText(file);
-          loading.querySelector(".mentor-message").textContent = "正在识别表单并核对填写规范…";
-          result = await post("/api/mentor/review", { filename: file.name, text });
+        if(cancelling) {
+          result=me?.role==="student" ? await post("/api/agent/plan",{question,conversationId:mentorConversationId ||= randomHex(16)}) : {ok:true,cancelled:true,answer:"好的，暂不继续本次检查。"};
           clearFile();
-        } else result = await post(status.enabled ? "/api/mentor/chat" : "/api/mentor/retrieve", { question, history });
+        } else if (file) {
+          if (submitIntent && status.enabled) {
+            const stageForm = new FormData();
+            stageForm.append("file", file, file.name);
+            const staged = await uploadWithProgress("/api/agent/upload", stageForm, loading.querySelector(".mentor-bubble") || loading);
+            result = staged.inputRequired ? staged : await post("/api/agent/plan", { question, files: [{ name: file.name, ref: staged.file_ref }], conversationId: mentorConversationId ||= randomHex(16) });
+            clearFile();
+          } else {
+            const text = await extractReviewText(file);
+            loading.querySelector(".mentor-message").textContent = "正在识别表单并核对填写规范…";
+            result = await post("/api/mentor/review", { filename: file.name, text });
+            clearFile();
+          }
+        } else {
+          const endpoint = !me ? (status.enabled ? "/api/mentor/chat" : "/api/mentor/retrieve") : (status.enabled ? "/api/agent/plan" : "/api/mentor/retrieve");
+          result = await post(endpoint, status.enabled && me ? { question, history, conversationId: mentorConversationId ||= randomHex(16) } : { question, history });
+          if (status.enabled && result.deferred) result = await post("/api/mentor/chat", { question, history });
+        }
         if (!alive()) return;
+        if(result.cancelled)log.querySelectorAll("button[data-student-plan]").forEach(control=>control.disabled=true);
         loading.remove();
-        if (status.enabled || file) {
-          mentorHistory.push({ role: "user", content: displayQuestion }, { role: "assistant", content: result.answer, route: result.route, sources: result.sources || [] });
-          const row = appendMessage({ role: "assistant", content: "", sources: result.sources });
-          const msg = row.querySelector(".mentor-message");
-          focusReplyTop(row);
-          // 先按 markdown 渲染成最终排版，再逐字回填渲染后的文本，避免用户看到原始 markdown 符号
-          msg.innerHTML = renderMarkdown(result.answer);
-          const pending = [];
-          const walker = document.createTreeWalker(msg, NodeFilter.SHOW_TEXT);
-          let node;
-          while ((node = walker.nextNode())) {
-            if (node.nodeValue && node.nodeValue.length) { pending.push({ node, text: node.nodeValue }); node.nodeValue = ""; }
+        if (status.enabled || file || result.limitExceeded || result.cancelled || result.conversationOnly) {
+          mentorHistory.push({ role: "user", content: displayQuestion }, { role: "assistant", content: result.answer || "", route: result.route, sources: result.sources || [] });
+          const row = await appendTypedReply(result.answer || "", result.sources);
+          if (!row) return;
+          if (result.action?.type === "navigate") {
+            row.querySelector(".mentor-bubble").append(button("打开「" + agentRouteLabel(result.action.route) + "」", () => { closeMentor(); location.hash = result.action.route; }, "btn"));
           }
-          let tick = 0;
-          for (const item of pending) {
-            for (const ch of item.text) {
-              if (!alive()) return;
-              item.node.nodeValue += ch;
-              if (tick % 8 === 0) focusReplyTop(row);
-              tick++;
-              await new Promise(r => setTimeout(r, 14));
-            }
+          if (result.plan) {
+            const confirm = button("确认执行", async () => {
+              if (confirm.disabled) return;
+              confirm.disabled = true;
+              const progress = appendMessage({ role: "assistant", content: "正在执行已确认的操作…" });
+              const releaseExecution = busy(form);
+              attach.disabled = true; playGirlTyping(); scrollEnd();
+              try {
+                const outcome = await post("/api/agent/execute", { planId: result.plan.id, payloadHash: result.plan.payloadHash });
+                if (!alive()) return;
+                progress.remove();
+                focusReplyTop(appendMessage({ role: "assistant", content: outcome.message }));
+              } catch (error) {
+                progress.remove();
+                confirm.disabled = error.status===409;
+                focusReplyTop(appendMessage({ role: "assistant", content: mentorActionErrorText(error) }));
+              } finally { playGirlBack(); releaseExecution(); attach.disabled = false; }
+            }, "btn");
+            confirm.dataset.studentPlan=result.plan.id;
+            row.querySelector(".mentor-bubble").append(make("div", { className: "mentor-plan-preview" }, p(result.plan.preview)), confirm);
           }
-          focusReplyTop(row);
         } else {
           mentorHistory.push({ role: "user", content: displayQuestion });
-          focusReplyTop(appendMessage({ role: "assistant", content: result.sources?.length ? "找到以下相关资料：" : "目前没有找到相关资料，请换个更具体的问法。", sources: result.sources }));
+          await appendTypedReply(result.sources?.length ? "找到以下相关资料：" : "目前没有找到相关资料，请换个更具体的问法。", result.sources);
         }
-      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: error.code && /^M-/.test(error.code) ? mentorErrorText(error.code, error.message) : error.message + "。请稍后重试。" })); }
+      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: error instanceof DocumentInputError ? error.message : mentorErrorText(error) })); }
       finally { playGirlBack(); release(); attach.disabled = false; }
     });
-  } catch (error) { shell.replaceChildren(notice(error.message, "error")); } })();
+  } catch (error) { shell.replaceChildren(notice(mentorErrorText(error), "error")); } })();
   return shell;
 }
 
@@ -845,7 +1212,7 @@ function resetMentorPanel() {
 }
 
 function notificationsPage() {
-  const shell = make("div", { className: "view view-notifications" }, pageHead("STUDENT / INBOX", "通知中心", "重要节点和材料提醒会集中显示在这里。"), notice("正在读取通知…"));
+  const shell = make("div", { className: "view view-notifications" }, pageHead("STUDENT / INBOX", "通知中心", "重要节点和材料提醒会集中显示在这里。"), skeleton());
   (async () => { try {
     const data = await api("/api/notifications");
     shell.replaceChildren(pageHead("STUDENT / INBOX", "通知中心", "重要节点和材料提醒会集中显示在这里。"));
@@ -856,6 +1223,8 @@ function notificationsPage() {
         read.disabled = true;
         try {
           await post("/api/notifications/" + item.id + "/read", {});
+          unreadNotifications = Math.max(0, unreadNotifications - 1);
+          nav();
           row.classList.add("read");
           read.remove();
         } catch (error) {
@@ -865,7 +1234,7 @@ function notificationsPage() {
       });
       const row = make("div", { className: "notice-item" + (item.is_read ? " read" : "") },
         make("span", { className: "notice-dot" }),
-        make("div", {}, make("h2", { text: item.title }), p(item.content), make("time", { text: item.created_at }), make("p", { className: "small", role: "status" })),
+        make("div", {}, make("h2", { text: item.title }), p(item.content), make("time", { text: displayTime(item.created_at) }), make("p", { className: "small", role: "status" })),
         item.is_read ? null : read);
       shell.append(panel(row));
     }
@@ -1009,6 +1378,20 @@ function editScan(initialCanvas, onSelect) {
     const cached = { color: result.color };
     let selected = result.color;
     const use = button("使用扫描件", () => { recordActivity("scan_use"); onSelect(new File([selected], result.name, { type: "image/jpeg" })); cancel(); });
+    const toPdf = button("转成 PDF", async () => {
+      recordActivity("scan_pdf");
+      toPdf.disabled = true;
+      message.textContent = "正在生成 PDF…";
+      try {
+        const pdf = jpegToPdf(new Uint8Array(await selected.arrayBuffer()));
+        const name = result.name.replace(/\.(jpe?g)$/i, ".pdf");
+        onSelect(new File([pdf], name, { type: "application/pdf" }));
+        cancel();
+      } catch (error) {
+        message.textContent = error.message || "转成 PDF 失败，请重试。";
+        toPdf.disabled = false;
+      }
+    }, "secondary");
     const show = blob => {
       URL.revokeObjectURL(previewUrl);
       previewUrl = URL.createObjectURL(blob);
@@ -1019,12 +1402,12 @@ function editScan(initialCanvas, onSelect) {
     selectMode.addEventListener("change", async () => {
       const mode = selectMode.value;
       recordActivity("scan_mode");
-      selectMode.disabled = use.disabled = true;
+      selectMode.disabled = use.disabled = toPdf.disabled = true;
       try {
         cached[mode] ??= await result.enhance(mode);
         if (img.isConnected) show(cached[mode]);
       } catch (error) { message.textContent = error.message; selectMode.value = Object.keys(cached).find(key => cached[key] === selected); }
-      finally { selectMode.disabled = use.disabled = false; }
+      finally { selectMode.disabled = use.disabled = toPdf.disabled = false; }
     });
     const recognized = make("textarea", { rows: 6, "aria-label": "可编辑的识别文字" });
     const ocrStatus = make("p", { className: "small", role: "status" });
@@ -1054,7 +1437,7 @@ function editScan(initialCanvas, onSelect) {
       finally { if (engine) await engine.terminate(); ocr.disabled = false; }
     }, "secondary");
     content.replaceChildren(img, ocrStatus, resultPanel);
-    actions.replaceChildren(button("返回裁剪", () => crop(), "secondary"), selectMode, ocr, use);
+    actions.replaceChildren(button("返回裁剪", () => crop(), "secondary"), selectMode, ocr, use, toPdf);
   }
 
   crop();
@@ -1062,13 +1445,66 @@ function editScan(initialCanvas, onSelect) {
   dialog.showModal();
 }
 
+// 网页内摄像头：直接取流拍照，绕开系统相机取景框的网格/参考线/水印。
+function openCamera() {
+  return new Promise(resolve => {
+    const dialog = make("dialog", { className: "scan-overlay-card camera-dialog", "aria-label": "拍照" });
+    const status = make("p", { className: "small", role: "status", text: "正在打开相机…" });
+    const content = make("div", { className: "scan-content" });
+    const actions = make("div", { className: "upload-actions" });
+    const video = make("video", { autoplay: "", playsinline: "", muted: "", className: "camera-view" });
+    video.muted = true;
+    dialog.append(make("div", { className: "scan-heading" }, make("h2", { text: "拍照" }), status), content, actions);
+    let stream = null, settled = false;
+    const finish = value => { if (settled) return; settled = true; dialog.close(); resolve(value); };
+    dialog.addEventListener("close", () => {
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      dialog.remove();
+      if (!settled) { settled = true; resolve(null); }
+    }, { once: true });
+    const cancel = button("取消", () => finish(null), "secondary");
+    const shoot = button("拍摄", () => {
+      if (!stream || !video.videoWidth) { status.textContent = "相机尚未就绪，请稍候再拍。"; return; }
+      shoot.disabled = true;
+      status.textContent = "正在生成照片…";
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
+      canvas.toBlob(blob => finish(blob ? new File([blob], "拍照_" + stamp + ".jpg", { type: "image/jpeg" }) : null), "image/jpeg", 0.95);
+    });
+    actions.replaceChildren(cancel, shoot);
+    document.body.append(dialog);
+    dialog.showModal();
+    (async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error("unsupported");
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 2200 }, height: { ideal: 2200 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        content.replaceChildren(video);
+        status.textContent = "对准材料，点击「拍摄」。";
+      } catch (error) {
+        status.textContent = "无法打开相机（未授权、无摄像头或浏览器不支持）。请改用「扫描相册图片」。";
+        actions.replaceChildren(button("关闭", () => finish(null)));
+      }
+    })();
+  });
+}
 function checkPage() {
-  const shell = make("div", { className: "view view-check" }, pageHead("STUDENT / SUBMISSION", "材料提交", "上传 Word、PDF 或图片，提交后可在材料记录中查看。"), notice("正在读取材料列表…"));
+  const shell = make("div", { className: "view view-check" }, pageHead("STUDENT / SUBMISSION", "材料提交", "上传 Word、PDF 或图片，提交后可在材料记录中查看。"), skeleton());
   (async () => { try {
     const data = await api("/api/materials");
     const materialChoices = data.materials.map(x => [x.id, x.name]);
-    const scanInput = make("input", { type: "file", accept: "image/*", capture: "environment", className: "hidden-input", "aria-label": "拍照扫描" });
-    const scanButton = button("拍照扫描", () => scanInput.click(), "secondary");
+    const scanButton = button("拍照扫描", async () => {
+      recordActivity("scan_camera");
+      const file = await openCamera();
+      if (file) scanFromFile(file);
+    }, "secondary");
     const gallery = make("input", { type: "file", accept: "image/*", className: "hidden-input", tabindex: "-1", "aria-label": "扫描照片" });
     const fileStatus = make("p", { className: "small", role: "status" });
     let scannedFile = null, uploadKey = null;
@@ -1082,7 +1518,7 @@ function checkPage() {
         make("span", { className: "small", text: "点击选择 · 每份最大 10 MB" }),
         make("input", { name: "file", type: "file", accept: materialAccept, "aria-label": "材料文件" })),
       fileStatus, progress, make("div", { className: "upload-actions" }, scanButton, button("扫描相册图片", () => gallery.click(), "secondary"), submit));
-    form.append(scanInput, gallery);
+    form.append(gallery);
     const input = form.elements.file;
     function resetUpload() {
       uploadKey = null;
@@ -1095,11 +1531,7 @@ function checkPage() {
       resetUpload();
       fileStatus.textContent = input.files[0]?.name || "";
     });
-    async function chooseScan(event) {
-      const picker = event.currentTarget;
-      const file = picker.files[0];
-      picker.value = "";
-      if (!file) return;
+    async function scanFromFile(file) {
       const release = busy(form);
       try {
         const canvas = await decodeImage(file);
@@ -1113,10 +1545,58 @@ function checkPage() {
       } catch (error) { feedback(form, error.message); }
       finally { release(); }
     }
-    scanInput.addEventListener("change", chooseScan);
-    gallery.addEventListener("change", chooseScan);
-    const output = panel(make("div", { className: "panel-head" }, make("h2", { text: "质检结果" })),
-      make("div", { className: "empty-state" }, make("strong", { text: "等待检查" }), "选择文件后，提交结果将在这里显示。"));
+    gallery.addEventListener("change", event => {
+      const file = event.currentTarget.files[0];
+      event.currentTarget.value = "";
+      if (file) scanFromFile(file);
+    });
+    const outputBody = make("div", { className: "check-subpanel" },
+      make("div", { className: "empty-state" }, make("strong", { text: "等待检查" }), "选择文件后，质检结果将在这里显示。"));
+    const submissionsBody = make("div", { className: "check-subpanel" },
+      make("div", { className: "empty-state" }, make("strong", { text: "暂无已提交文件" }), "提交后会在下方按阶段列出。"));
+    const combined = panel(
+      make("div", { className: "panel-head" }, make("h2", { text: "提交结果" }), make("span", { className: "small", text: "上方为质检结果，下方为已提交文件（按阶段）" })),
+      make("h3", { className: "check-section-title", text: "质检结果" }), outputBody,
+      make("h3", { className: "check-section-title", text: "已提交文件" }), submissionsBody);
+    const checkStatus = item => item.review_status === "已通过" ? "已通过" :
+      item.review_status === "退回修改" ? "退回修改" :
+      item.review_status === "待审阅" ? (item.monitor_approved ? "待辅导员审阅" : "待学生管理员初审") : "已提交";
+    const stageOrder = ["application", "activist", "development-target", "probationary-acceptance", "probationary-regularization"];
+    const submissionRow = item => make("tr", {},
+      make("td", { text: item.material_name }),
+      make("td", {}, make("a", { className: "text-link small", href: "/api/checks/" + item.id + "/file", text: item.filename })),
+      make("td", { className: "submission-time-cell" }, make("time", { datetime: item.checked_at, text: displayTime(item.checked_at) })),
+      make("td", {}, make("span", { className: "badge submission-status " + (item.review_status === "已通过" ? "done" : "missing"), text: checkStatus(item) })),
+      make("td", { className: "material-actions-cell" }, materialActionMenu([
+        make("a", { className: "material-action-item", href: "/api/checks/" + item.id + "/file", text: "下载文件" }),
+        item.review_status === "待审阅" && !item.viewed_at ? make("button", { type: "button", className: "material-action-item", text: "撤销重发", onclick: async event => {
+          const btn = event.currentTarget; btn.disabled = true; btn.textContent = "撤销中…";
+          try { await post("/api/checks/" + item.id + "/withdraw", {}); await renderSubmitted(); }
+          catch (error) { btn.disabled = false; btn.textContent = "撤销重发"; alert(error.message); }
+        } }) : null], item.material_name)));
+    const renderSubmitted = async () => {
+      try {
+        const checks = (await api("/api/checks")).checks || [];
+        if (!checks.length) {
+          submissionsBody.replaceChildren(make("div", { className: "empty-state" }, make("strong", { text: "暂无已提交文件" }), "提交后会在下方按阶段列出。"));
+          return;
+        }
+        const grouped = new Map();
+        for (const item of checks) {
+          const key = item.stage_slug || "其他";
+          if (!grouped.has(key)) grouped.set(key, []);
+          grouped.get(key).push(item);
+        }
+        const sections = [...grouped.entries()]
+          .sort((a, b) => stageOrder.indexOf(a[0]) - stageOrder.indexOf(b[0]))
+          .map(([slug, items]) => [
+            make("h4", { className: "check-stage", text: items[0].stage_name || slug }),
+            tableWrap(make("table", { className: "data" }, make("thead", {}, make("tr", {}, ["材料", "文件", "提交时间", "状态", "操作"].map(x => make("th", { text: x })))), make("tbody", {}, ...items.map(submissionRow))))
+          ]);
+        submissionsBody.replaceChildren(...sections.flat());
+      } catch { submissionsBody.replaceChildren(make("div", { className: "empty-state" }, "无法读取提交记录")); }
+    };
+    renderSubmitted();
     form.addEventListener("submit", async event => {
       event.preventDefault();
       const release = busy(form);
@@ -1136,12 +1616,12 @@ function checkPage() {
         input.value = "";
         fileStatus.textContent = "";
         scannedFile = null;
-        output.replaceChildren(make("div", { className: "panel-head" }, make("h2", { text: inspected ? "质检结果" : "提交结果" }), inspected ? make("span", { className: "small", text: results.length + " 项结果" }) : null),
-          inspected ? make("div", { className: "results-list" },
+        outputBody.replaceChildren(inspected ? make("div", { className: "results-list" },
             results.length ? results.map(r => make("div", { className: "result-row" }, make("strong", { text: r.message }), p(r.suggestion))) :
               [make("div", { className: "result-row" }, make("strong", { text: "未发现格式问题" }), p("已完成当前规则检查。"))]) : null,
           notice(inspected ? "文件已提交，DOCX 格式检查已完成。" : "文件已提交，等待人工审阅。", "success"),
           make("a", { className: "text-link", href: "/api/checks/" + saved.id + "/file", text: "下载已保存的材料 →" }));
+        renderSubmitted();
       } catch (error) {
         progress.textContent = "";
         if (uploadKey) submit.textContent = "重试提交";
@@ -1149,9 +1629,9 @@ function checkPage() {
       }
       finally { release(); }
     });
-    shell.replaceChildren(pageHead("STUDENT / SUBMISSION", "材料提交", "上传 Word、PDF 或图片，提交后可在材料记录中查看。"),
+    shell.replaceChildren(pageHead("STUDENT / SUBMISSION", "材料提交", "上传 Word、PDF 或图片，提交后可在下方查看和撤销。"),
       panel(make("div", { className: "panel-head" }, make("h2", { text: "上传并提交材料" })),
-        p("DOCX 会检查标题、正文和落款格式。旧版 Word、PDF 和图片提交后由人工审阅。"), form), output);
+        p("DOCX 会检查标题、正文和落款格式。旧版 Word、PDF 和图片提交后由人工审阅。"), form), combined);
   } catch (error) { shell.replaceChildren(pageHead("STUDENT / SUBMISSION", "材料提交"), notice(error.message, "error")); } })();
   return shell;
 }
@@ -1218,7 +1698,7 @@ function checksPage(monitor = false) {
   const rows = make("tbody");
   const selected = new Set();
   const count = make("span", { className: "bulk-count", text: "已选 0 份" });
-  const canReview = x => x.review_status === "待审阅" && (monitor ? !x.monitor_approved : !!x.monitor_approved);
+  const canReview = x => x.review_status === "待审阅" && (monitor ? !x.monitor_approved : true);
   const note = field("退回修改说明", "reviewNote", "text", false);
   const noteInput = note.querySelector("input");
   const selectAll = make("input", { type: "checkbox", "aria-label": "选择本页待审阅材料", onchange: event => {
@@ -1228,7 +1708,7 @@ function checksPage(monitor = false) {
     make("th", { className: "bulk-select" }, selectAll),
     ["学生 / 班级", "材料", "文件", "审阅状态", "提交时间"].map(text => make("th", { text })))), rows);
   const classField = select("班级", "classId", [["", "全部班级"]]);
-  const statusField = select("状态", "status", [["", "全部状态"], ["staff", "待辅导员审阅"], ["monitor", "待班长初审"], ["approved", "已通过"], ["returned", "退回修改"]]);
+  const statusField = select("状态", "status", [["", "全部状态"], ["staff", "待辅导员审阅"], ["monitor", "待学生管理员初审"], ["approved", "已通过"], ["returned", "退回修改"]]);
   const since = field("提交日期起", "since", "date", false);
   const filters = make("form", { className: "bulk-tools review-filters" }, monitor ? null : classField, statusField, since,
     make("button", { type: "submit", className: "secondary", text: "筛选" }));
@@ -1273,7 +1753,7 @@ function checksPage(monitor = false) {
       selectAll.checked = false;
       count.textContent = "已选 0 份";
       rows.replaceChildren(...data.checks.map(x => {
-        const status = x.review_status === "待审阅" ? x.monitor_approved ? "待辅导员审阅" : "待班长初审" : x.review_status;
+        const status = x.review_status === "待审阅" ? x.monitor_approved ? "待辅导员审阅" : "待学生管理员初审" : x.review_status;
         return make("tr", {},
           make("td", { className: "bulk-select" }, canReview(x) ? make("input", { type: "checkbox", "aria-label": "选择 " + (x.student_name || x.student_id) + " 的 " + x.material_name, onchange: event => {
             if (event.target.checked) selected.add(x.id); else selected.delete(x.id);
@@ -1301,7 +1781,7 @@ function checksPage(monitor = false) {
 }
 
 function formsPage() {
-  const shell = make("div", { className: "view view-forms" }, pageHead("LIBRARY / DOWNLOADS", "资料下载", "按培养阶段查找和下载所需表格。"), notice("正在读取表格…"));
+  const shell = make("div", { className: "view view-forms" }, pageHead("LIBRARY / DOWNLOADS", "资料下载", "按培养阶段查找和下载所需表格。"), skeleton());
   (async () => { try {
     const data = await api("/api/forms");
     const upload = isStaffUser() ? make("form", { className: "form-grid form-upload" },
@@ -1357,19 +1837,50 @@ function formsPage() {
 }
 const isStaffUser = () => me?.role === "admin" || me?.role === "counselor";
 
+function hierarchyPage() {
+  const shell = make("div", { className: "view view-hierarchy" }, pageHead("STAFF / ORG", "管理体系", "查看各专业、班级与学生的培养状态，学生管理员置顶。"), skeleton());
+  hierarchyWorkspace(shell, { make, pageHead, api, post, field, select, button, actionDialog, feedback, busy })
+    .catch(error => shell.replaceChildren(pageHead("STAFF / ORG", "管理体系"), notice(error.message, "error")));
+  return shell;
+}
+
+function skeleton() {
+  return make("div", { "aria-hidden": "true" },
+    make("div", { className: "skeleton skeleton-block", style: "height:120px" }),
+    make("div", { className: "skeleton skeleton-block" }),
+    make("div", { className: "skeleton skeleton-block", style: "height:160px" }));
+}
+
+function adminSkeleton() {
+  return make("div", { "aria-hidden": "true" },
+    make("div", { className: "skeleton-stats" }, [1, 2, 3, 4].map(() => make("div", { className: "skeleton skeleton-card" }))),
+    make("div", { className: "skeleton skeleton-block" }),
+    make("div", { className: "skeleton skeleton-block" }));
+}
+
 function adminPage() {
-  const adminTitle = me.role === "admin" ? "管理员控制台" : "辅导员控制台";
+  const adminTitle = make("h1", { className: "page-title" },
+    make("span", { text: me.role === "admin" ? "管理员工作台" : "辅导员工作台" }));
+  const adminGreeting = () => greetingClock(dayPart() + "好，您辛苦了！");
   const adminCode = me.role === "admin" ? "ADMIN / CONSOLE" : "COUNSELOR / CONSOLE";
-  const shell = make("div", { className: "view view-admin" }, pageHead(adminCode, adminTitle, "管理学生档案、辅导员与培养进度。"), notice("正在读取数据…"));
+  const shell = make("div", { className: "view view-admin" }, pageHead(adminCode, adminTitle, "管理学生档案、辅导员与培养进度。", adminGreeting()), adminSkeleton());
   (async () => { try {
     const filters = new URLSearchParams(location.search);
     const data = await api("/api/admin/dashboard?" + filters);
+    if (me.role === "counselor") {
+      await counselorWorkspace(shell, data, { make, panel, pageHead, api, post, field, select, button, feedback, busy, actionDialog, openMentor, showStudent, greeting: adminGreeting, title: adminTitle, user: me });
+      return;
+    }
     const collegeChoices = data.colleges.map(x => [x.id, x.name]);
-    const majorLabel = id => (data.majors.find(m => m.id === id)?.name || "") + " · " + (data.colleges.find(c => c.id === (data.majors.find(m => m.id === id)?.college_id))?.name || "");
+    const gradeChoices = data.grades.map(x => [x.id, x.name]);
+    const gradeName = id => (data.grades.find(g => g.id === id)?.name || "");
+    const majorLabel = id => (data.majors.find(m => m.id === id)?.name || "") + " · " + gradeName(data.majors.find(m => m.id === id)?.grade_id);
     const majorChoices = data.majors.map(x => [x.id, majorLabel(x.id)]);
-    const visibleClasses = me.role === "admin" ? data.classes : data.classes.filter(c => c.major_id === me.major_id);
+    const gradeMajorIds = new Set(me.role === "admin" ? data.majors.map(m => m.id) : data.majors.filter(m => m.grade_id === me.grade_id).map(m => m.id));
+    const visibleClasses = me.role === "admin" ? data.classes : data.classes.filter(c => gradeMajorIds.has(c.major_id));
     const classChoices = visibleClasses.map(x => [x.id, (data.majors.find(m => m.id === x.major_id)?.name || "") + " · " + x.name]);
     const needCollege = me.role === "admin" && collegeChoices.length === 0;
+    const needGrade = me.role === "admin" && gradeChoices.length === 0;
     const needMajor = me.role === "admin" && majorChoices.length === 0;
     const searchForm = make("form", { className: "inline-form" },
       field("检索学生（姓名或学号）", "q", "text", false, new URLSearchParams(location.search).get("q") || ""),
@@ -1382,7 +1893,7 @@ function adminPage() {
       history.replaceState(null, "", url); render();
     });
     const inviteForm = make("form", { className: "inline-form" },
-      select("专业", "majorId", majorChoices, majorChoices[0]?.[0]),
+      select("年级", "gradeId", gradeChoices, gradeChoices[0]?.[0]),
       select("角色", "role", [["counselor", "辅导员"]]),
       field("邀请数量（1–50）", "count", "number", true, "1"),
       make("button", { className: "btn", type: "submit", text: "生成邀请码" }));
@@ -1407,8 +1918,16 @@ function adminPage() {
       try { await post("/api/admin/departments", formData(collegeForm)); render(); }
       catch (error) { feedback(collegeForm, error.message); }
     });
-    const majorForm = make("form", { className: "inline-form" },
+    const gradeForm = make("form", { className: "inline-form" },
       select("所属学院", "collegeId", collegeChoices, collegeChoices[0]?.[0]),
+      field("新年级名称（如 23级）", "name"), make("button", { className: "btn", type: "submit", text: "添加年级" }));
+    gradeForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      try { await post("/api/admin/grades", formData(gradeForm)); render(); }
+      catch (error) { feedback(gradeForm, error.message); }
+    });
+    const majorForm = make("form", { className: "inline-form" },
+      select("所属年级", "gradeId", gradeChoices, gradeChoices[0]?.[0]),
       field("新专业名称", "name"), make("button", { className: "btn", type: "submit", text: "添加专业" }));
     majorForm.addEventListener("submit", async event => {
       event.preventDefault();
@@ -1416,7 +1935,7 @@ function adminPage() {
       catch (error) { feedback(majorForm, error.message); }
     });
     const classForm = make("form", { className: "inline-form" },
-      select("所属专业", "majorId", me.role === "admin" ? majorChoices : [[me.major_id, majorLabel(me.major_id)]], me.role === "admin" ? majorChoices[0]?.[0] : me.major_id),
+      select("所属专业", "majorId", me.role === "admin" ? majorChoices : data.majors.filter(m => m.grade_id === me.grade_id).map(m => [m.id, majorLabel(m.id)]), me.role === "admin" ? majorChoices[0]?.[0] : (data.majors.filter(m => m.grade_id === me.grade_id)[0]?.id)),
       field("新班级名称", "name"), make("button", { className: "btn", type: "submit", text: "添加班级" }));
     classForm.addEventListener("submit", async event => {
       event.preventDefault();
@@ -1435,9 +1954,9 @@ function adminPage() {
       catch (error) { feedback(addStudentForm, error.message); }
       finally { release(); }
     });
-    const addCounselorForm = (me.role === "admin" && majorChoices.length) ? make("form", { className: "inline-form" },
+    const addCounselorForm = (me.role === "admin" && gradeChoices.length) ? make("form", { className: "inline-form" },
       field("姓名", "name"), field("用户名", "username", "text"),
-      select("专业", "majorId", majorChoices, majorChoices[0]?.[0]),
+      select("年级", "gradeId", gradeChoices, gradeChoices[0]?.[0]),
       make("button", { className: "btn", type: "submit", text: "添加辅导员" })) : null;
     if (addCounselorForm) addCounselorForm.addEventListener("submit", async event => {
       event.preventDefault();
@@ -1450,7 +1969,7 @@ function adminPage() {
     const studentCount = make("span", { className: "bulk-count", text: "已选 0 人" });
     const setMonitor = async (student, cls) => {
       if (!cls) return feedback(shell, "请先将学生分配到班级");
-      if (!await actionDialog("设置班长", "将 " + student.name + " 设为「" + cls.name + "」的班长。")) return;
+      if (!await actionDialog("设置学生管理员", "将 " + student.name + " 设为「" + cls.name + "」的学生管理员。")) return;
       try { await post("/api/admin/classes/monitor", { classId: cls.id, studentId: student.id }); render(); }
       catch (error) { feedback(shell, error.message); }
     };
@@ -1464,21 +1983,21 @@ function adminPage() {
           studentCount.textContent = "已选 " + selectedStudents.size + " 人";
         } })),
         make("td", { text: student.student_no }), make("td", { text: student.name }),
-        make("td", { text: (student.major_name ? student.major_name + " · " : "") + (student.class_name || "未分班") }),
+        make("td", { text: (student.grade_name ? student.grade_name + " · " : "") + (student.major_name ? student.major_name + " · " : "") + (student.class_name || "未分班") }),
         make("td", { text: data.nodes.find(x => x.slug === student.current_node_slug)?.name || "" }),
         make("td", {}, button("管理", () => showStudent(student, data), "secondary"),
-          button("设班长", () => setMonitor(student, data.classes.find(c => c.id === student.class_id)), "secondary"),
+          button("设学生管理员", () => setMonitor(student, data.classes.find(c => c.id === student.class_id)), "secondary"),
           button("移入回收站", async () => {
             if (!await actionDialog("移入回收站", student.name + " 将无法登录。可在回收站恢复账号。", "移入回收站")) return;
             try { await post("/api/admin/students/bulk-delete", { studentIds: [student.id] }); render(); }
             catch (error) { feedback(shell, error.message); }
           }, "secondary"))))));
     const counselorsTable = make("table", { className: "data" },
-      make("thead", {}, make("tr", {}, ["姓名", "用户名", "专业", "操作"].map(x => make("th", { text: x })))),
+      make("thead", {}, make("tr", {}, ["姓名", "用户名", "年级", "操作"].map(x => make("th", { text: x })))),
       make("tbody", {}, data.counselors.map(counselor => make("tr", {},
         make("td", { text: counselor.name || "—" }),
         make("td", { text: counselor.username }),
-        make("td", { text: counselor.major_name || "未分配" }),
+        make("td", { text: counselor.grade_name || "未分配" }),
         make("td", {}, button("移入回收站", async () => {
           if (!await actionDialog("移入回收站", (counselor.name || counselor.username) + " 将无法登录。可在回收站恢复账号。", "移入回收站")) return;
           try { await post("/api/admin/counselors/bulk-delete", { usernames: [counselor.username] }); render(); }
@@ -1496,39 +2015,131 @@ function adminPage() {
     };
     const bulkTools = make("div", { className: "bulk-tools" }, studentCount,
       button("批量推进下一阶段", () => bulkAction("advance")),
-      button("批量移入回收站", () => bulkAction("delete"), "secondary"));
+      button("批量移入回收站", () => bulkAction("delete"), "secondary danger"));
     const metrics = make("div", { className: "metric-grid" },
       metric("学生档案", String(data.students.length), "当前可管理的学生"),
       ...(me.role === "admin" ? [metric("辅导员", String(data.counselors.length), "已注册辅导员")] : []),
-      metric("班级", String(visibleClasses.length), me.role === "admin" ? "全部班级" : "本专业班级"),
-      ...(me.role === "admin" ? [metric("专业", String(data.majors.length), "已配置专业"), metric("学院", String(data.colleges.length), "已配置学院")] : []),
+      metric("班级", String(visibleClasses.length), me.role === "admin" ? "全部班级" : "本年级班级"),
+      ...(me.role === "admin" ? [metric("专业", String(data.majors.length), "已配置专业"), metric("年级", String(data.grades.length), "已配置年级"), metric("学院", String(data.colleges.length), "已配置学院")] : []),
       ...(me.role === "admin" ? [metric("有效邀请", String(data.invites.filter(x => x.role === "counselor" && !x.used_by && new Date(x.expires_at) > new Date()).length), "未使用的辅导员邀请码", true)] : []));
-    shell.replaceChildren(pageHead(adminCode, adminTitle, "管理学生档案、辅导员与培养进度。"),
-      make("div", { className: "upload-actions" },
-        make("a", { href: "#operations", className: "secondary", text: "操作记录" }),
-        make("a", { href: "#recycle", className: "secondary", text: "回收站" })),
+    const notifyTargets = [
+      ...(me.role === "counselor"
+        ? data.majors.filter(m => m.grade_id === me.grade_id).map(m => ["major:" + m.id, "专业 · " + m.name])
+        : data.majors.map(m => ["major:" + m.id, "专业 · " + m.name])),
+      ...visibleClasses.map(c => ["class:" + c.id, "班级 · " + c.name])
+    ];
+    const notifyForm = make("form", { className: "form-grid" },
+      field("通知标题", "title", "text", true, "重要提醒"),
+      make("label", { className: "field wide" }, make("span", { text: "通知内容" }), make("textarea", { name: "content", required: "", rows: 4, placeholder: "填写通知正文" })),
+      select("收件范围", "target", notifyTargets, notifyTargets[0]?.[0]),
+      make("button", { className: "btn", type: "submit", text: "发送站内通知" }));
+    notifyForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      const release = busy(notifyForm);
+      try {
+        const values = formData(notifyForm);
+        const [kind, raw] = (values.target || "").split(":");
+        const audience = kind === "class" ? { classId: Number(raw) } : kind === "major" ? { majorId: Number(raw) } : {};
+        const result = await post("/api/admin/notifications", { title: values.title, content: values.content, audience });
+        feedback(notifyForm, "已发送给 " + result.count + " 名学生。", "success");
+      } catch (error) { feedback(notifyForm, error.message); }
+      finally { release(); }
+    });
+    const deadlineForm = make("form", { className: "form-grid" },
+      select("材料", "materialId", data.materials.map(x => [x.id, x.name])),
+      select("适用年级", "deadlineGrade", [["", "全部年级（全校全选）"], ...gradeChoices]),
+      select("适用专业", "deadlineMajor", [["", "全部专业"]]),
+      select("适用班级", "deadlineClass", [["", "全部班级"]]),
+      field("截止日期", "deadlineDate", "date", true),
+      field("时间（北京时间）", "deadlineTime", "text", true, "23:59"),
+      make("div", { className: "upload-actions", style: "grid-column:1/-1;justify-content:flex-start" },
+        make("button", { className: "btn", type: "submit", text: "设置截止" }),
+        button("清除该范围截止", async () => {
+          const release = busy(deadlineForm);
+          try {
+            const values = formData(deadlineForm);
+            const result = await post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: "", ...adminDeadlineScope(values) });
+            feedback(deadlineForm, result.message, "success");
+          } catch (error) { feedback(deadlineForm, error.message); }
+          finally { release(); }
+        }, "secondary")));
+    const adminDeadlineScope = values => values.deadlineClass
+      ? { scopeType: "class", scopeId: Number(values.deadlineClass) }
+      : values.deadlineMajor ? { scopeType: "major", scopeId: Number(values.deadlineMajor) }
+      : values.deadlineGrade ? { scopeType: "grade", scopeId: Number(values.deadlineGrade) }
+      : { scopeType: "all", scopeId: 0 };
+    const fillSelect = (el, rows, empty) => {
+      el.replaceChildren(make("option", { value: "", text: empty }), ...rows.map(([v, t]) => make("option", { value: v, text: t })));
+    };
+    const updateAdminDeadlineCascade = () => {
+      const gid = Number(deadlineForm.elements.deadlineGrade.value);
+      const mid = Number(deadlineForm.elements.deadlineMajor.value);
+      const majors = gid ? data.majors.filter(m => m.grade_id === gid) : [];
+      fillSelect(deadlineForm.elements.deadlineMajor, majors.map(m => [m.id, m.name]), gid ? "全部专业（本年级全选）" : "请先选择年级");
+      deadlineForm.elements.deadlineMajor.disabled = !gid;
+      if (gid && majors.some(m => m.id === mid)) deadlineForm.elements.deadlineMajor.value = String(mid);
+      const activeMid = Number(deadlineForm.elements.deadlineMajor.value);
+      const classes = activeMid ? data.classes.filter(c => c.major_id === activeMid) : [];
+      fillSelect(deadlineForm.elements.deadlineClass, classes.map(c => [c.id, c.name]), activeMid ? "全部班级" : "请先选择专业");
+      deadlineForm.elements.deadlineClass.disabled = !activeMid;
+    };
+    deadlineForm.elements.deadlineGrade.addEventListener("change", () => {
+      deadlineForm.elements.deadlineMajor.value = "";
+      deadlineForm.elements.deadlineClass.value = "";
+      updateAdminDeadlineCascade();
+    });
+    deadlineForm.elements.deadlineMajor.addEventListener("change", () => {
+      deadlineForm.elements.deadlineClass.value = "";
+      updateAdminDeadlineCascade();
+    });
+    updateAdminDeadlineCascade();
+    deadlineForm.elements.deadlineDate.addEventListener("click", () => { try { deadlineForm.elements.deadlineDate.showPicker?.(); } catch {} });
+    deadlineForm.elements.deadlineTime.placeholder = "例如 18:30";
+    deadlineForm.elements.deadlineTime.pattern = "([01][0-9]|2[0-3]):[0-5][0-9]";
+    deadlineForm.elements.deadlineTime.maxLength = 5;
+    deadlineForm.elements.deadlineTime.title = "请输入24小时制时间，例如18:30";
+    deadlineForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      const release = busy(deadlineForm);
+      try {
+        const values = formData(deadlineForm);
+        const result = await post("/api/admin/materials/deadline", { materialId: values.materialId, deadline: values.deadlineDate + " " + values.deadlineTime, ...adminDeadlineScope(values) });
+        feedback(deadlineForm, result.message, "success");
+      } catch (error) { feedback(deadlineForm, error.message); }
+      finally { release(); }
+    });
+    shell.replaceChildren(pageHead(adminCode, adminTitle, "管理学生档案、辅导员与培养进度。", adminGreeting()),
       metrics,
+      panel(make("div", { className: "panel-head" }, make("h2", { text: "发送站内通知" }), make("span", { className: "small", text: "手动向学生发送站内信。" })), notifyForm),
+      panel(make("div", { className: "panel-head" }, make("h2", { text: "材料截止时间" }), make("span", { className: "small", text: "设置后学生端「我的档案」会显示倒计时提示，也可用办公助理设置。" })), deadlineForm),
       panel(make("div", { className: "panel-head" }, make("h2", { text: "检索学生" })), searchForm),
       ...(addStudentForm ? [panel(make("div", { className: "panel-head" }, make("h2", { text: "手动添加学生" }), make("span", { className: "small", text: "单独添加一名学生到班级，初始密码 cauc+学号。" })), addStudentForm)] : []),
       ...(me.role === "admin" ? [
-        ...(addCounselorForm ? [panel(make("div", { className: "panel-head" }, make("h2", { text: "手动添加辅导员" }), make("span", { className: "small", text: "单独添加一名辅导员到专业，初始密码 cauc+用户名。" })), addCounselorForm)] : []),
+        ...(addCounselorForm ? [panel(make("div", { className: "panel-head" }, make("h2", { text: "手动添加辅导员" }), make("span", { className: "small", text: "单独添加一名辅导员到年级，初始密码 cauc+用户名。" })), addCounselorForm)] : []),
         panel(make("div", { className: "panel-head" }, make("h2", { text: "辅导员管理" }), make("span", { className: "small", text: "共 " + data.counselors.length + " 人 · 批量增删请用右下角办公助理" })),
           data.counselors.length ? tableWrap(counselorsTable) : make("div", { className: "empty-state" }, make("strong", { text: "尚无辅导员" }), "可手动添加，或打开办公助理批量添加。"))
       ] : []),
-      panel(make("div", { className: "panel-head" }, make("h2", { text: "班级设置" }), make("span", { className: "small", text: "创建班级并命名，学生提交后可选该班班长" })),
+      panel(make("div", { className: "panel-head" }, make("h2", { text: "班级设置" }), make("span", { className: "small", text: "创建班级并命名，学生提交后可选该班学生管理员" })),
         classForm,
         data.classes.length ? tableWrap(make("table", { className: "data" },
-          make("thead", {}, make("tr", {}, ["班级", "专业", "班长", "操作"].map(x => make("th", { text: x })))),
-          make("tbody", {}, visibleClasses.map(cls => make("tr", {},
-            make("td", { text: cls.name }),
-            make("td", { text: data.majors.find(m => m.id === cls.major_id)?.name || "" }),
-            make("td", { text: data.students.find(s => s.id === cls.monitor_user_id)?.name || "未设置" }),
-            make("td", {}, button("查看学生", () => {
-              history.replaceState(null, "", "?classId=" + cls.id + "#admin");
-              render();
-            }, "secondary"))))))) : null),
+          make("thead", {}, make("tr", {}, ["班级", "专业", "学生管理员", "操作"].map(x => make("th", { text: x })))),
+          make("tbody", {}, visibleClasses.map(cls => {
+            const monitor = data.students.find(s => s.id === cls.monitor_user_id);
+            return make("tr", {},
+              make("td", { text: cls.name }),
+              make("td", { text: data.majors.find(m => m.id === cls.major_id)?.name || "" }),
+              make("td", {}, monitor ? make("span", {}, monitor.name, " ", make("a", { className: "text-link small", text: "取消", onclick: async () => {
+                if (!await actionDialog("取消学生管理员", "取消「" + cls.name + "」的学生管理员 " + monitor.name + "？")) return;
+                try { await post("/api/admin/classes/monitor", { classId: cls.id, studentId: null }); render(); }
+                catch (error) { feedback(shell, error.message); }
+              } })) : "未设置"),
+              make("td", {}, button("查看学生", () => {
+                history.replaceState(null, "", "?classId=" + cls.id + "#admin");
+                render();
+              }, "secondary")));
+          })))) : null),
       ...(me.role === "admin" ? [
-        ...(!needCollege ? [panel(make("div", { className: "panel-head" }, make("h2", { text: "学院与专业设置" })), collegeForm, majorForm)] : [panel(make("div", { className: "panel-head" }, make("h2", { text: "学院与专业设置" })), collegeForm)]),
+        panel(make("div", { className: "panel-head" }, make("h2", { text: "学院、年级与专业设置" })), collegeForm, ...(collegeChoices.length ? [gradeForm] : []), ...(gradeChoices.length ? [majorForm] : [])),
         ...(!needMajor ? [panel(make("div", { className: "panel-head" }, make("h2", { text: "邀请辅导员" })), inviteForm, inviteOutput)] : [])
       ] : []),
       panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" }), make("span", { className: "small", text: "共 " + data.students.length + " 人" })),
@@ -1540,15 +2151,40 @@ function adminPage() {
         }, "secondary") : null,
         data.students.length ? bulkTools : null,
         data.students.length ? tableWrap(students) : make("div", { className: "empty-state" }, make("strong", { text: "尚无学生" }), "打开办公助理上传入围名单，或在上方手动添加。")));
-  } catch (error) { shell.replaceChildren(pageHead(adminCode, adminTitle), notice(error.message, "error")); } })();
+    if (me.role === "counselor") {
+      // 默认聚焦检索与学生档案，低频表单仍在原页面按需展开。
+      const tools = make("section", { className: "panel counselor-tools" },
+        make("div", { className: "panel-head" }, make("h2", { text: "常用工具" })),
+        make("p", { className: "small muted", text: "需要时展开；批量登记和更新也可以交给右下角办公助理。" }));
+      const labels = new Map([["发送站内通知", "发送通知"], ["材料截止时间", "设置截止时间"], ["手动添加学生", "添加学生"], ["班级设置", "班级设置"]]);
+      for (const section of [...shell.children]) {
+        const heading = section.querySelector?.(".panel-head h2");
+        const label = labels.get(heading?.textContent);
+        if (!label) continue;
+        const details = make("details", { className: "counselor-tool" }, make("summary", { text: label }));
+        const content = make("div", { className: "counselor-tool-content" });
+        for (const child of [...section.children]) if (!child.classList.contains("panel-head")) content.append(child);
+        details.append(content); tools.append(details); section.remove();
+      }
+      shell.append(tools);
+      for (const row of students.querySelectorAll("tbody tr")) {
+        const cell = row.lastElementChild;
+        const actions = [...cell.children];
+        const more = make("details", { className: "student-more" }, make("summary", { text: "更多" }),
+          make("div", { className: "student-more-actions" }, ...actions.slice(1)));
+        cell.replaceChildren(make("div", { className: "student-row-actions" }, actions[0], more));
+      }
+    }
+    if (pendingScroll !== null) { window.scrollTo(0, pendingScroll); pendingScroll = null; }
+  } catch (error) { shell.replaceChildren(pageHead(adminCode, adminTitle, "", adminGreeting()), notice(error.message, "error")); } })();
   return shell;
 }
-function showStudent(student, data) {
-  const orgLine = [student.college_name, student.major_name, student.class_name].filter(Boolean).join(" · ") || "未分配学院/专业/班级";
+function showStudent(student, data, target = root, onBack = () => navigate("admin"), onSaved = null) {
+  const orgLine = [student.college_name, student.grade_name, student.major_name, student.class_name].filter(Boolean).join(" · ") || "未分配学院/年级/专业/班级";
   const wrap = make("div", { className: "view view-student-detail" },
     pageHead("STAFF / STUDENT PROFILE", student.name + "的档案", "学号 " + student.student_no + " · " + orgLine),
-    button("← 返回工作台", () => navigate("admin"), "secondary"));
-  const classChoices = (me.role === "admin" ? data.classes : data.classes.filter(c => c.major_id === me.major_id)).map(x => [x.id, (data.majors.find(m => m.id === x.major_id)?.name || "") + " · " + x.name]);
+    button("← 返回工作台", onBack, "secondary"));
+  const classChoices = (me.role === "admin" ? data.classes : data.classes.filter(c => (data.majors.find(m => m.id === c.major_id)?.grade_id) === me.grade_id)).map(x => [x.id, (data.majors.find(m => m.id === x.major_id)?.name || "") + " · " + x.name]);
   const profileForm = make("form", { className: "form-grid" },
     select("班级", "classId", classChoices, student.class_id),
     field("年级", "grade", "text", false, student.grade || ""),
@@ -1558,7 +2194,7 @@ function showStudent(student, data) {
   profileForm.addEventListener("submit", async event => {
     event.preventDefault();
     const release = busy(profileForm);
-    try { await post("/api/admin/students/" + student.id + "/profile", formData(profileForm)); feedback(profileForm, "基本资料已更新", "success"); }
+    try { await post("/api/admin/students/" + student.id + "/profile", formData(profileForm)); if (onSaved) await onSaved(); feedback(profileForm, "基本资料已更新", "success"); }
     catch (error) { feedback(profileForm, error.message); }
     finally { release(); }
   });
@@ -1567,7 +2203,14 @@ function showStudent(student, data) {
     make("button", { className: "btn", type: "submit", text: "保存节点" }));
   nodeForm.addEventListener("submit", async event => {
     event.preventDefault();
-    try { await post("/api/admin/students/" + student.id, formData(nodeForm)); feedback(nodeForm, "节点已更新", "success"); }
+    try {
+      await post("/api/admin/students/" + student.id, formData(nodeForm));
+      if (onSaved) await onSaved();
+      const node = data.nodes.find(item => item.slug === nodeForm.elements.nodeSlug.value);
+      const choices = data.materials.filter(item => item.stage_slug === (node?.stage_slug || student.current_stage_slug));
+      materialForm.elements.materialId.replaceChildren(...choices.map(item => make("option", { value: item.id, text: item.name })));
+      feedback(nodeForm, "节点已更新", "success");
+    }
     catch (error) { feedback(nodeForm, error.message); }
   });
   const materialChoices = data.materials.filter(x => x.stage_slug === student.current_stage_slug);
@@ -1596,7 +2239,7 @@ function showStudent(student, data) {
     panel(make("div", { className: "panel-head" }, make("h2", { text: "材料状态" })), materialForm),
     filesPanel,
     panel(make("div", { className: "panel-head" }, make("h2", { text: "站内通知" })), notificationForm));
-  root.replaceChildren(wrap);
+  target.replaceChildren(wrap);
   (async () => { try {
     const result = await api("/api/admin/students/" + student.id + "/files");
     const table = make("table", { className: "data" },
@@ -1605,7 +2248,7 @@ function showStudent(student, data) {
         make("td", { text: file.stage_name }), make("td", { text: file.material_name }),
         make("td", {}, make("a", { href: "/api/checks/" + file.id + "/file", text: file.filename })),
         make("td", { text: file.review_status || "待审阅" }),
-        make("td", { text: file.checked_at })))));
+        make("td", { text: displayTime(file.checked_at) })))));
     filesPanel.replaceChildren(make("div", { className: "panel-head" }, make("h2", { text: "已提交文件" }), make("span", { className: "small", text: result.files.length + " 份" })),
       result.files.length ? tableWrap(table) : make("div", { className: "empty-state" }, "这名学生尚未提交文件。"));
   } catch (error) { filesPanel.replaceChildren(notice(error.message, "error")); } })();
@@ -1618,6 +2261,7 @@ async function init() {
     if (config.initialized && location.hash === "#bootstrap") {
       history.replaceState(null, "", "#login");
     }
+    await refreshUnreadNotifications();
     render();
     const fab = document.getElementById("mentorFab");
     if (fab) fab.addEventListener("click", () => mentorPanelOpen ? closeMentor() : openMentor());
@@ -1629,4 +2273,12 @@ async function init() {
   }
 }
 window.addEventListener("hashchange", render);
+// The standalone demo can switch its in-memory identity without reloading or touching production auth.
+window.addEventListener("demo-role-change", async () => {
+  resetMentorPanel();
+  config = await api("/api/config");
+  await refreshMe();
+  await refreshUnreadNotifications();
+  render();
+});
 init();

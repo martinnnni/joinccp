@@ -46,10 +46,59 @@ export function normalizedAttachment(file, forms = false) {
 }
 
 export const materialAccept = [...materialExtensions.map(ext => "." + ext), ...new Set(materialExtensions.map(ext => uploadType("." + ext).mime))].join(",");
-export const officeAccept = materialAccept + ",.xls,.xlsx,.csv,.txt";
+export const officeAccept = materialAccept + ",.xls,.xlsx,.csv,.txt,.zip";
+
+const maxZipEntries = 2000;
+const maxZipUncompressedBytes = 64 * 1024 * 1024;
+const forbiddenOfficeEntry = /(?:^|\/)(?:vbaproject\.bin|vbadata\.xml|activex\/|macrosheets\/)/i;
+
+// 解析 ZIP 中央目录以校验 OOXML 文档结构并拒绝含宏/解压炸弹的伪装文件。
+function inspectOfficeZip(buffer, ext) {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const minEocd = 22;
+  if (bytes.length < minEocd) return false;
+  const searchStart = Math.max(0, bytes.length - 65557);
+  let eocdOffset = -1;
+  for (let i = bytes.length - minEocd; i >= searchStart; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocdOffset = i; break; }
+  }
+  if (eocdOffset === -1) return false;
+  const entryCount = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (entryCount === 0 || entryCount > maxZipEntries || cdOffset + cdSize > eocdOffset) return false;
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let offset = cdOffset;
+  let totalUncompressed = 0;
+  let hasContentTypes = false;
+  let hasMainDocument = false;
+  const mainTarget = ext === "docx" ? "word/document.xml" : "xl/workbook.xml";
+  for (let i = 0; i < entryCount; i++) {
+    if (offset + 46 > cdOffset + cdSize || view.getUint32(offset, true) !== 0x02014b50) return false;
+    const uncompressedSize = view.getUint32(offset + 24, true);
+    const nameLen = view.getUint16(offset + 28, true);
+    const extraLen = view.getUint16(offset + 30, true);
+    const commentLen = view.getUint16(offset + 32, true);
+    if (offset + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) return false;
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > maxZipUncompressedBytes) return false;
+    const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLen)).replaceAll("\\", "/");
+    if (forbiddenOfficeEntry.test(name)) return false;
+    const lower = name.toLowerCase();
+    if (lower === "[content_types].xml") hasContentTypes = true;
+    if (lower === mainTarget) hasMainDocument = true;
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return hasContentTypes && hasMainDocument;
+}
 
 export async function matchesUploadType(file, type) {
   const bytes = new Uint8Array(await file.slice(0, 16).arrayBuffer());
   const header = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-  return type.signature.test(header);
+  if (!type.signature.test(header)) return false;
+  if (type.ext === "docx" || type.ext === "xlsx") {
+    return inspectOfficeZip(await file.arrayBuffer(), type.ext);
+  }
+  return true;
 }
