@@ -4,6 +4,7 @@ import JSZip from "jszip";
 import { maxBatchBytes, maxFileBytes, uploadType } from "../upload-types.js";
 
 export const zipMaxEntries = 30;
+export class ZipInputError extends Error {}
 
 const usable = name => {
   const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() || "";
@@ -12,11 +13,11 @@ const usable = name => {
 
 // 返回 { files: File[], skipped: string[] }；不合法时抛错。
 export async function expandZip(file) {
-  if (file.size > maxBatchBytes) throw new Error("压缩包「" + file.name + "」超过 30 MB，请分批处理。");
-  const zip = await JSZip.loadAsync(file).catch(() => { throw new Error("无法读取压缩包「" + file.name + "」，请确认是有效的 ZIP 文件。"); });
+  if (file.size > maxBatchBytes) throw new ZipInputError("压缩包「" + file.name + "」超过 30 MB，请分批处理。");
+  const zip = await JSZip.loadAsync(file).catch(() => { throw new ZipInputError("无法读取压缩包「" + file.name + "」，请确认是有效的 ZIP 文件。"); });
   const entries = Object.values(zip.files).filter(entry => !entry.dir && !entry.name.split("/").some(part => part.startsWith(".") || part === "__MACOSX"));
-  if (!entries.length) throw new Error("压缩包「" + file.name + "」里没有任何文件。");
-  if (entries.length > zipMaxEntries) throw new Error("压缩包「" + file.name + "」内有 " + entries.length + " 份文件，单次最多 " + zipMaxEntries + " 份，请拆分后再传。");
+  if (!entries.length) throw new ZipInputError("压缩包「" + file.name + "」里没有任何文件。");
+  if (entries.length > zipMaxEntries) throw new ZipInputError("压缩包「" + file.name + "」内有 " + entries.length + " 份文件，单次最多 " + zipMaxEntries + " 份，请拆分后再传。");
   const used = new Set(), files = [], skipped = [];
   const baseCount = new Map();
   for (const entry of entries) {
@@ -37,10 +38,10 @@ export async function expandZip(file) {
     const declaredSize = entry._data?.uncompressedSize;
     if (typeof declaredSize === "number" && declaredSize > maxFileBytes) { skipped.push(base); continue; }
     if (!usable(name)) { skipped.push(base); continue; }
-    const blob = await entry.async("blob");
+    const blob = await entry.async("blob").catch(()=>{throw new ZipInputError("压缩包中的文件无法解压，请重新生成 ZIP 后再试。");});
     if (blob.size < 1 || blob.size > maxFileBytes) { skipped.push(base); continue; }
     totalExpandedBytes += blob.size;
-    if (totalExpandedBytes > maxBatchBytes) throw new Error("压缩包「" + file.name + "」解压后总大小超过 30 MB，请分批处理。");
+    if (totalExpandedBytes > maxBatchBytes) throw new ZipInputError("压缩包「" + file.name + "」解压后总大小超过 30 MB，请分批处理。");
     const item = new File([blob], name);
     used.add(name.toLowerCase());
     files.push(item);

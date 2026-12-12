@@ -14,6 +14,10 @@ export function mentorErrorText(error, status) {
   if (code === "M-110") return guestLimitMessage;
   return "错误代码 " + code + "。请将错误代码报告给辅导员和支持团队";
 }
+export function mentorActionErrorText(error) {
+  if(error?.status===409)return "这份操作预览已失效，或相关信息已变化。请重新生成预览并确认。";
+  return mentorErrorText(error);
+}
 export function mentorErrorPayload(error, status) {
   return { ok: false, error: mentorErrorText(error, status), code: mentorErrorCode(error, status) };
 }

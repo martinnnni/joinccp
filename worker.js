@@ -12,7 +12,7 @@ import { officeMessages, parseOfficePlan } from "./office-agent.js";
 import { OFFICE_CARD_LABELS, OFFICE_READ_ACTIONS, officeRequestKind, seedOfficeCard } from "./office-cards.js";
 import { officeHistoryWindow, officeContextSnapshot, officeContinuation, officeContextMessage, mergeOfficeFollowup, isOfficeCancellation, officeConversationReply } from "./office-context.js";
 import { decideAgentPolicy, protectedMentorIntent } from "./agent-policy.js";
-import { FORM_SCHEMA, redactPhone, looksLikeActionRequest, isAccountDeletionRequest, isProxyRequest, studentActionMessages, parseStudentAction } from "./mentor-actions.js";
+import { FORM_SCHEMA, redactPhone, looksLikeActionRequest, isAccountDeletionRequest, isProxyRequest, studentActionMessages, parseStudentAction, studentConversationReply } from "./mentor-actions.js";
 
 const json = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), {
   status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...extra }
@@ -400,12 +400,12 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
     assert(user, "请先登录", 401);
     assert(user.role === "student", "仅学生可使用文件检查", 403);
     enforceAgentPolicy(user, "mentor.review", audit);
-    if (!enabled) throw mentorFailure("M-100");
     const data = await bodyJson(request);
     const filename = clean(data.filename, 150);
     const content = redactSensitivePii(String(data.text ?? "").replace(/\0/g, "").trim());
-    assert(/\.(docx|pdf)$/i.test(filename), "只支持 Word DOCX 或 PDF 文件");
-    assert(content.length >= 20 && content.length <= 20000, "文档可识别文字需在 20 至 20000 字之间");
+    const inputMessage=!/\.(docx|pdf)$/i.test(filename) ? "文件检查支持 Word DOCX 或 PDF。旧版 Word 请先另存为 DOCX，图片可到材料提交页面上传。" : content.length<20 ? "未能提取足够文字。扫描版 PDF 请先转为可搜索 PDF 或 DOCX，再重新检查。" : content.length>20000 ? "文档文字超过 20000 字，请拆分后检查。" : null;
+    if(inputMessage)return json({ok:true,answer:inputMessage,sources:[],route:"document_input_required"});
+    if (!enabled) throw mentorFailure("M-100");
     await enforceUserAiQuota(env, user);
     const catalog = (await env.DB.prepare("SELECT m.id,m.name,s.name AS stage_name FROM materials m JOIN stages s ON s.slug=m.stage_slug ORDER BY s.position,m.id").all()).results;
     const identification = await deepSeekContent(env, { model: mentorConfig(env).classifierModel,
@@ -2104,13 +2104,22 @@ export async function agentRoutes(request, env, path, user, audit = {}) {
   if (!path.startsWith("/api/agent/")) return null;
   enforceAgentPolicy(user, "student.agent", audit);
   if (path === "/api/agent/plan" && request.method === "POST") {
-    if (!agentActionsEnabled(env)) return json({ ok: true, deferred: true, answer: null, action: null, plan: null });
     const data = await bodyJson(request);
     const question = clean(data.question, 500), documentText = redactSensitivePii(clean(data.documentText, 25000));
     const files = Array.isArray(data.files) ? data.files.slice(0, 11).map(item => ({ name: clean(item?.name, 150), ref: /^[a-f0-9]{32}$/.test(String(item?.ref ?? "")) ? String(item.ref) : "" })) : [];
     const history = Array.isArray(data.history) ? data.history.slice(-6) : [];
     const conversationId = clean(data.conversationId, 64) || randomHex(16);
     assert(question || documentText || files.length, "请描述任务");
+    if(isOfficeCancellation(question)) {
+      const scope=data.conversationId?" AND conversation_id=?":"",now=iso();
+      await env.DB.prepare("UPDATE student_plans SET expires_at=? WHERE user_id=? AND status='pending' AND expires_at>?"+scope).bind(now,user.id,now,...(scope?[conversationId]:[])).run();
+      const running=await env.DB.prepare("SELECT COUNT(*) AS n FROM student_plans WHERE user_id=? AND status='running'"+scope).bind(user.id,...(scope?[conversationId]:[])).first();
+      audit.action="agent_cancel";audit.targets="own pending student plans";
+      return json({ok:true,cancelled:true,action:null,plan:null,answer:running?.n ? "已取消待确认操作。正在执行的提交无法通过对话中断，请到材料提交页面核对。" : "好的，不继续这项操作了。尚未执行的提交或修改已取消，已提交的材料不会被撤回。"});
+    }
+    const shortReply=studentConversationReply(question);
+    if(shortReply && !files.length && !documentText)return json({ok:true,answer:shortReply,action:null,plan:null,conversationOnly:true});
+    if (!agentActionsEnabled(env)) return json({ ok: true, deferred: true, answer: null, action: null, plan: null });
     if (isAccountDeletionRequest(question)) {
       audit.action = "agent_reject"; audit.targets = "account_deletion";
       return json({ ok: true, answer: "账号注销由辅导员或管理员处理，请直接联系你的辅导员。", action: null, plan: null });
@@ -2180,7 +2189,7 @@ export async function agentRoutes(request, env, path, user, audit = {}) {
     const plan = JSON.parse(row.payload_json);
     assert(!row.action_type || row.action_type === plan.type, "操作内容不一致，请重新提出", 409);
     enforceAgentPolicy(user, "student.tool", audit, plan.type, row.user_id);
-    const locked = await env.DB.prepare("UPDATE student_plans SET status='running' WHERE id=? AND user_id=? AND status='pending'").bind(planId, user.id).run();
+    const locked = await env.DB.prepare("UPDATE student_plans SET status='running' WHERE id=? AND user_id=? AND status='pending' AND expires_at>?").bind(planId, user.id,iso()).run();
     assert(locked.meta.changes === 1, "操作已在执行中", 409);
     audit.action = "agent_execute"; audit.targets = plan.type + " plan:" + planId;
     try {
@@ -2231,8 +2240,8 @@ export async function agentRoutes(request, env, path, user, audit = {}) {
     const file = form.get("file");
     assert(file && typeof file.arrayBuffer === "function", "请选择文件");
     const filename = clean(file.name, 150), type = uploadType(filename);
-    assert(type && file.size > 0 && file.size <= maxFileBytes, "仅支持不超过 10 MB 的 Word、PDF 或图片");
-    assert(await matchesUploadType(file, type), "文件内容与扩展名不符");
+    const inputMessage=!(type && file.size>0 && file.size<=maxFileBytes) ? "请选择不超过 10 MB、非空的 Word、PDF 或图片。" : !await matchesUploadType(file,type) ? "文件内容与扩展名不符，或文档结构无法识别。请重新另存文件后上传。" : null;
+    if(inputMessage)return json({ok:true,inputRequired:true,answer:inputMessage,action:null,plan:null,route:"attachment_input_required"});
     const fileRef = randomHex(16);
     const key = "agent-stage/" + user.id + "/" + fileRef + "." + type.ext;
     await env.FILES.put(key, await file.arrayBuffer(), { httpMetadata: { contentType: type.mime } });

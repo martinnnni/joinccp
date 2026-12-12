@@ -1,15 +1,16 @@
 import JSZip from "jszip";
 import officialForms from "../official-forms.json";
-import { extractReviewText } from "./file-text.js";
+import { extractReviewText, DocumentInputError } from "./file-text.js";
 import { extractRosterText, readStructuredStudentRoster } from "./roster.js";
 import { deriveVerifier } from "./pbkdf2.js";
 import { fileExtension, materialAccept, maxBatchBytes, maxFileBytes, normalizedAttachment, officeAccept, uploadType } from "../upload-types.js";
 import { decodeImage, processImage, rotateScan, validCrop } from "./scan.js";
 import { jpegToPdf } from "./pdf-write.js";
-import { expandZip } from "./zip.js";
+import { expandZip, ZipInputError } from "./zip.js";
 import { updateWatermark, watermarkInspector } from "./watermark.js";
 import { counselorWorkspace } from "./counselor.js";
-import { mentorErrorText } from "../mentor-errors.js";
+import { mentorErrorText, mentorActionErrorText } from "../mentor-errors.js";
+import { studentConversationReply } from "../mentor-actions.js";
 import { typeReplyHtml } from "./typed-reply.js";
 import { authStory } from "./auth-story.js";
 import { hierarchyWorkspace } from "./hierarchy.js";
@@ -754,7 +755,7 @@ function rosterEditor(initial, alive, onDone) {
         try {
           const outcome = await post("/api/office/execute", { planId: preview.plan.id, jitToken: preview.plan.jitToken });
           if (draft.isConnected && alive()) { rosterForm.remove(); onDone(outcome.message); }
-        } catch (error) { confirm.disabled = false; feedback(rosterForm, mentorErrorText(error)); }
+        } catch (error) { confirm.disabled = error.status===409; feedback(rosterForm, mentorActionErrorText(error)); }
         finally { controls.forEach(control => { control.disabled = false; }); }
       });
       result.append(p(preview.plan.preview), confirm);
@@ -818,13 +819,13 @@ function mentorPage() {
     const acceptStaffFiles = (incoming, zipNote) => {
       if (!incoming.length) { clearFile(); appendMessage({ role: "assistant", content: "没有可用的文件。支持 Word、PDF、图片及 Excel、CSV、TXT，也可直接上传包含这些文件的 ZIP 压缩包。" }); return; }
       if (incoming.length > 30 || incoming.some(item => (!uploadType(item.name, true) && !/\.(csv|txt)$/i.test(item.name)) || item.size < 1 || item.size > maxFileBytes)) {
-        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
+        clearFile(); appendMessage({ role: "assistant", content: "请检查文件类型和大小：每份不能超过 10 MB，不能是空文件，一次最多选择 30 份。支持 Word、PDF、图片、Excel、CSV 和 TXT。" }); return;
       }
       if (incoming.reduce((total, item) => total + item.size, 0) > maxBatchBytes) {
-        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
+        clearFile(); appendMessage({ role: "assistant", content: "附件总大小超过 30 MB，请分批选择。" }); return;
       }
       if (new Set(incoming.map(item => item.name.toLowerCase())).size !== incoming.length) {
-        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
+        clearFile(); appendMessage({ role: "assistant", content: "有重名附件，请修改文件名后再选择，方便逐份指定归属。" }); return;
       }
       selectedFiles = incoming; textarea.required = false; attachment.hidden = false;
       attachment.replaceChildren(make("span", { text: (zipNote ? zipNote + "：" : "") + incoming.map(item => item.name).join("、") }), button("移除", clearFile, "mentor-remove-attachment"));
@@ -847,13 +848,13 @@ function mentorPage() {
             }
             selectedFromZip = true;
             acceptStaffFiles(all, "已从压缩包解出 " + all.length + " 份文件" + (skippedAll.length ? "（跳过不支持：" + skippedAll.join("、") + "）" : ""));
-          } catch (error) { clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); }
+          } catch (error) { clearFile(); appendMessage({ role: "assistant", content: error instanceof ZipInputError ? error.message : mentorErrorText(error) }); }
         })();
         return;
       }
       const allowed = /\.(docx|pdf)$/i;
       if (!allowed.test(file.name) || file.size > 10 * 1024 * 1024 || file.size < 1) {
-        clearFile(); appendMessage({ role: "assistant", content: mentorErrorText("M-112") }); return;
+        clearFile(); appendMessage({ role: "assistant", content: "文件检查请选择不超过 10 MB、非空的 Word DOCX 或 PDF。旧版 .doc 请先另存为 .docx；图片可到材料提交页面上传。" }); return;
       }
       selectedFile = file; textarea.required = false; attachment.hidden = false;
       attachment.replaceChildren(make("span", { text: file.name }), button("移除", clearFile, "mentor-remove-attachment"));
@@ -1012,8 +1013,9 @@ function mentorPage() {
             } catch (error) {
               if(session===officeSession)setCardState("failed");
               progress.remove();
-              confirm.disabled = false;
-              focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
+              confirm.disabled = error.status===409;
+              if(error.status===409)pendingOfficePlan=null;
+              focusReplyTop(appendMessage({ role: "assistant", content: mentorActionErrorText(error) }));
             } finally { lockCard(false); if (pendingOfficePlan !== plan.id) confirm.disabled = true; playGirlBack(); releaseExecution(); attach.disabled = false; }
           }, "btn");
           pendingOfficeButton = confirm;
@@ -1104,26 +1106,30 @@ function mentorPage() {
         const zipHint = selectedFromZip && !question ? "请把这批文件按培养阶段上传到资料下载专区" : question;
         await handleOfficeSubmit(zipHint, selectedFiles); return;
       }
-      if (!file && question.length < 2) { textarea.setCustomValidity("请输入至少两个字的问题"); textarea.reportValidity(); textarea.setCustomValidity(""); return; }
+      if (!file && question.length < 2 && !(me?.role==="student" && studentConversationReply(question))) { textarea.setCustomValidity("请补充一下具体问题"); textarea.reportValidity(); textarea.setCustomValidity(""); return; }
       const release = busy(form);
       attach.disabled = true;
       const history = mentorHistory.slice(-6);
       userReading = false;
       if (log.contains(empty)) empty.remove();
-      const submitIntent = /(提交|上传|交|归档|递交)/.test(question) && /(材料|文件|申请书|附件|思想汇报|自传|表)/.test(question);
-      const displayQuestion = file ? (submitIntent ? "提交文件" : "检查文件") + "：" + file.name + (question ? "\n" + question : "") : question;
+      const cancelling=isOfficeCancellation(question);
+      const submitIntent = !cancelling && /(提交|上传|交|归档|递交)/.test(question) && /(材料|文件|申请书|附件|思想汇报|自传|表)/.test(question);
+      const displayQuestion = cancelling ? question : file ? (submitIntent ? "提交文件" : "检查文件") + "：" + file.name + (question ? "\n" + question : "") : question;
       appendMessage({ role: "user", content: displayQuestion });
-      const loading = appendMessage({ role: "assistant", content: file ? (submitIntent ? "正在准备提交…" : "正在读取文档文字…") : status.enabled ? "正在思考…" : "正在检索…" });
+      const loading = appendMessage({ role: "assistant", content: cancelling ? "正在取消待确认操作…" : file ? (submitIntent ? "正在准备提交…" : "正在读取文档文字…") : status.enabled ? "正在思考…" : "正在检索…" });
       playGirlTyping();
       textarea.value = ""; textarea.blur(); resize(); scrollEnd();
       try {
         let result;
-        if (file) {
+        if(cancelling) {
+          result=me?.role==="student" ? await post("/api/agent/plan",{question,conversationId:mentorConversationId ||= randomHex(16)}) : {ok:true,cancelled:true,answer:"好的，暂不继续本次检查。"};
+          clearFile();
+        } else if (file) {
           if (submitIntent && status.enabled) {
             const stageForm = new FormData();
             stageForm.append("file", file, file.name);
             const staged = await uploadWithProgress("/api/agent/upload", stageForm, loading.querySelector(".mentor-bubble") || loading);
-            result = await post("/api/agent/plan", { question, files: [{ name: file.name, ref: staged.file_ref }], conversationId: mentorConversationId ||= randomHex(16) });
+            result = staged.inputRequired ? staged : await post("/api/agent/plan", { question, files: [{ name: file.name, ref: staged.file_ref }], conversationId: mentorConversationId ||= randomHex(16) });
             clearFile();
           } else {
             const text = await extractReviewText(file);
@@ -1137,8 +1143,9 @@ function mentorPage() {
           if (status.enabled && result.deferred) result = await post("/api/mentor/chat", { question, history });
         }
         if (!alive()) return;
+        if(result.cancelled)log.querySelectorAll("button[data-student-plan]").forEach(control=>control.disabled=true);
         loading.remove();
-        if (status.enabled || file || result.limitExceeded) {
+        if (status.enabled || file || result.limitExceeded || result.cancelled || result.conversationOnly) {
           mentorHistory.push({ role: "user", content: displayQuestion }, { role: "assistant", content: result.answer || "", route: result.route, sources: result.sources || [] });
           const row = await appendTypedReply(result.answer || "", result.sources);
           if (!row) return;
@@ -1159,17 +1166,18 @@ function mentorPage() {
                 focusReplyTop(appendMessage({ role: "assistant", content: outcome.message }));
               } catch (error) {
                 progress.remove();
-                confirm.disabled = false;
-                focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
+                confirm.disabled = error.status===409;
+                focusReplyTop(appendMessage({ role: "assistant", content: mentorActionErrorText(error) }));
               } finally { playGirlBack(); releaseExecution(); attach.disabled = false; }
             }, "btn");
+            confirm.dataset.studentPlan=result.plan.id;
             row.querySelector(".mentor-bubble").append(make("div", { className: "mentor-plan-preview" }, p(result.plan.preview)), confirm);
           }
         } else {
           mentorHistory.push({ role: "user", content: displayQuestion });
           await appendTypedReply(result.sources?.length ? "找到以下相关资料：" : "目前没有找到相关资料，请换个更具体的问法。", result.sources);
         }
-      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }
+      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: error instanceof DocumentInputError ? error.message : mentorErrorText(error) })); }
       finally { playGirlBack(); release(); attach.disabled = false; }
     });
   } catch (error) { shell.replaceChildren(notice(mentorErrorText(error), "error")); } })();

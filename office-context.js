@@ -3,8 +3,8 @@ import { parseOfficePlan } from "./office-agent.js";
 export const OFFICE_HISTORY_TURNS = 24;
 export function isOfficeCancellation(question) {
   const text=String(question||"").trim().replace(/[\s，,。.!！?？]/g,"");
-  if (/^(?:cancel(?:it|that|this|thetask|theoperation)?|nevermind|don'?tdelete)$/i.test(text)) return true;
-  return /^(?:算了|不用了|不要了|(?:取消|撤销|停止)(?:(?:刚才|上面|这次|这个|当前|待确认)的?)?(?:操作|任务|预览|删除|发送|执行)?(?:了|吧)?|(?:先|暂时)?(?:不|别|不要|不用)(?:删|删除|发|发送|提交|上传|登记|注册|重置|推进|执行|操作)(?:这些学生|这些账号|他们|学生|账号)?(?:了|吧)?)(?:谢谢)?$/.test(text);
+  if (/^(?:cancel(?:it|that|this|thetask|theoperation)?|nevermind|don'?t(?:delete|submit|upload))$/i.test(text)) return true;
+  return /^(?:算了|不用了|不要了|(?:取消|撤销|停止)(?:(?:刚才|上面|这次|这个|当前|待确认)的?)?(?:操作|任务|预览|删除|发送|提交|上传|修改|执行)?(?:了|吧)?|(?:先|暂时)?(?:不|别|不要|不用)(?:删|删除|发|发送|交|提交|上传|改|修改|更新|登记|注册|重置|推进|执行|操作)(?:这些学生|这些账号|他们|学生|账号|材料|文件)?(?:了|吧)?)(?:谢谢)?$/.test(text);
 }
 export function officeConversationReply(question, context) {
   if (/[?？]/.test(String(question||""))) return null;
