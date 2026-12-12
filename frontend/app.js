@@ -2259,4 +2259,12 @@ async function init() {
   }
 }
 window.addEventListener("hashchange", render);
+// The standalone demo can switch its in-memory identity without reloading or touching production auth.
+window.addEventListener("demo-role-change", async () => {
+  resetMentorPanel();
+  config = await api("/api/config");
+  await refreshMe();
+  await refreshUnreadNotifications();
+  render();
+});
 init();
