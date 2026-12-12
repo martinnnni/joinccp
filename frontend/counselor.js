@@ -1,5 +1,22 @@
 export async function counselorWorkspace(shell, data, ui) {
-  const { make, panel, pageHead, api, post, field, select, button, feedback, busy, actionDialog, openMentor, showStudent, greeting, title } = ui;
+  const { make, panel, pageHead, api, post, field, select, button, feedback, busy, actionDialog, openMentor, showStudent, greeting, title, user } = ui;
+  const identity = user || {};
+  const grade = data.grades.find(item => item.id === identity.grade_id);
+  const college = identity.college_name || data.colleges.find(item => item.id === (identity.department_id || grade?.college_id))?.name || "学院未设置";
+  const profileCounts = make("dl", { className: "counselor-profile-counts" });
+  function updateProfileCounts() {
+    profileCounts.replaceChildren(...[["管理学生", data.students.length], ["管理专业", data.majors.length], ["管理班级", data.classes.length]].map(([label, count]) =>
+      make("div", {}, make("dt", { text: label }), make("dd", { text: String(count) }))));
+  }
+  updateProfileCounts();
+  const profile = panel(
+    make("div", { className: "panel-head" }, make("h2", { text: "我的个人资料" }), make("span", { className: "badge", text: "辅导员" })),
+    make("h3", { className: "counselor-profile-name", text: identity.name || identity.username || "辅导员" }),
+    make("p", { className: "counselor-profile-scope", text: [college, identity.grade_name || grade?.name || "年级未设置"].join(" · ") }),
+    make("p", { className: "counselor-profile-account", text: "登录账号：" + (identity.username || "未设置") }),
+    profileCounts,
+    make("div", { className: "counselor-profile-links" }, make("a", { href: "#operations", text: "操作记录" }), make("a", { href: "#password", text: "修改密码" })));
+  profile.classList.add("counselor-profile");
   const selected = new Set();
   const detail = make("div", { className: "counselor-student-detail" });
   const summary = make("p", { className: "small muted" });
@@ -66,6 +83,7 @@ export async function counselorWorkspace(shell, data, ui) {
     const oldStudents = new Map(data.students.map(s => [s.id, s]));
     latest.students = latest.students.map(s => Object.assign(oldStudents.get(s.id) || {}, s));
     Object.assign(data, latest);
+    updateProfileCounts();
     updateChoices();
     if (current && previousNode !== current.current_node_slug) {
       const nodeSelect = detail.querySelector('select[name="nodeSlug"]');
@@ -198,7 +216,8 @@ export async function counselorWorkspace(shell, data, ui) {
   studentInput.addEventListener("change", showSelected);
   updateChoices();
   const records = panel(make("div", { className: "panel-head" }, make("h2", { text: "学生档案" })), summary,
-    make("div", { className: "form-grid counselor-filters" }, major, cls, student), batch, detail);
+    make("div", { className: "form-grid counselor-filters" }, major, cls, student), batch);
   records.classList.add("counselor-records");
-  shell.replaceChildren(pageHead("COUNSELOR", title, "管理本年级学生档案与培养进度。", greeting()), tools, records);
+  shell.replaceChildren(pageHead("COUNSELOR", title, "管理本年级学生档案与培养进度。", greeting()),
+    make("div", { className: "counselor-overview" }, profile, records), detail, tools);
 }

@@ -1849,7 +1849,7 @@ function adminPage() {
     const filters = new URLSearchParams(location.search);
     const data = await api("/api/admin/dashboard?" + filters);
     if (me.role === "counselor") {
-      await counselorWorkspace(shell, data, { make, panel, pageHead, api, post, field, select, button, feedback, busy, actionDialog, openMentor, showStudent, greeting: adminGreeting, title: adminTitle });
+      await counselorWorkspace(shell, data, { make, panel, pageHead, api, post, field, select, button, feedback, busy, actionDialog, openMentor, showStudent, greeting: adminGreeting, title: adminTitle, user: me });
       return;
     }
     const collegeChoices = data.colleges.map(x => [x.id, x.name]);

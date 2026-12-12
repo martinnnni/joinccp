@@ -79,6 +79,35 @@
 .counselor-batch-item:has(input:checked) { color: #8f1a28; background: #f9edef; border-color: #c88b98; }
 .counselor-batch-item input { accent-color: #a51f2d; }
 .counselor-student-detail > .student-row-actions { padding-bottom: 16px; border-bottom: 1px solid var(--console-border); }
+
+/* 个人资料与学生入口并排，具体学生的管理表单另起整行，避免半屏内挤压。 */
+.counselor-overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; align-items: start; min-width: 0; margin-bottom: 24px; }
+.counselor-overview > .panel { min-width: 0; margin: 0; }
+.counselor-profile {
+  padding: 28px 30px; border: 0; border-radius: var(--r-md);
+  background: linear-gradient(90deg, rgba(143,26,40,.97), rgba(155,27,42,.88) 48%, rgba(143,26,40,.75)), url('/campus-hero.webp') 58% 48% / cover no-repeat;
+  color: #fff; box-shadow: var(--shadow-red);
+}
+.view-admin .counselor-profile .panel-head h2 { color: #fff; }
+.counselor-profile .panel-head { flex-wrap: wrap; gap: 12px; }
+.counselor-profile .badge { color: #fff; border-color: rgba(255,255,255,.55); }
+.counselor-profile-name { font-size: clamp(26px, 2.8vw, 38px); line-height: 1.3; margin: 24px 0 10px; overflow-wrap: anywhere; }
+.counselor-profile .counselor-profile-scope, .counselor-profile .counselor-profile-account { color: #fff4f5; overflow-wrap: anywhere; }
+.counselor-profile-account { font-size: 14px; margin-top: 8px; }
+.counselor-profile-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 24px 0 20px; padding-top: 20px; border-top: 1px solid rgba(255,255,255,.35); }
+.counselor-profile-counts > div { min-width: 0; }
+.counselor-profile-counts dt { font-size: 13px; line-height: 1.6; color: #fff4f5; }
+.counselor-profile-counts dd { margin: 6px 0 0; font-size: 28px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.counselor-profile-links { display: flex; flex-wrap: wrap; gap: 16px; }
+.counselor-profile-links a { color: #fff; text-decoration: underline; text-underline-offset: 4px; font-size: 14px; }
+.counselor-profile-links a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+.view-admin > .counselor-student-detail { margin: 0 0 24px; }
+.view-admin > .counselor-student-detail:empty { display: none; }
+@media (max-width: 767px) {
+  .counselor-overview { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .counselor-profile { padding: 24px 20px; }
+  .counselor-profile-counts { gap: 12px; }
+}
 @media (max-width: 767px) {
   .counselor-filters { padding: 14px; }
   .counselor-tools .counselor-tool-content { padding: 14px; }
