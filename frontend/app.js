@@ -13,6 +13,7 @@ import { mentorErrorText } from "../mentor-errors.js";
 import { typeReplyHtml } from "./typed-reply.js";
 import { authStory } from "./auth-story.js";
 import { hierarchyWorkspace } from "./hierarchy.js";
+import { officeCardEditor } from "./office-card.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -956,6 +957,57 @@ function mentorPage() {
     const resize = () => { textarea.style.height = "auto"; textarea.style.height = Math.min(textarea.scrollHeight, 176) + "px"; };
     textarea.addEventListener("input", resize);
     textarea.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); form.requestSubmit(); } });
+    const mountOfficeConfirmation = (host, plan, files, lockCard = () => {}) => {
+      if (pendingOfficeButton) pendingOfficeButton.disabled = true;
+          pendingOfficePlan = plan.id;
+          const plannedFiles = files.slice();
+          const label = ["delete_students", "delete_counselors"].includes(plan.type) ? "移入回收站" :
+            plan.type === "send_notifications" ? "确认发送" : "确认执行";
+          const confirm = button(label, async () => {
+            if (pendingOfficePlan !== plan.id || confirm.disabled) return;
+            confirm.disabled = true;
+            lockCard(true);
+            const progress = appendMessage({ role: "assistant", content: "正在执行已确认的任务…" });
+            const releaseExecution = busy(form);
+            attach.disabled = true;
+            playGirlTyping(); scrollEnd();
+            try {
+              let outcome, temporaryPassword, passwordList;
+              if (plan.type === "reset_password") {
+                temporaryPassword = randomHex(12);
+                const newSalt = randomHex(16), newVerifier = await derive(temporaryPassword, newSalt);
+                outcome = await post("/api/office/execute", { planId: plan.id, jitToken: plan.jitToken, newSalt, newVerifier });
+              } else if (plan.type === "reset_passwords") {
+                passwordList = [];
+                const credentials = [];
+                for (const target of plan.targets) {
+                  const password = randomHex(12), newSalt = randomHex(16);
+                  credentials.push({studentNo:target.studentNo,newSalt,newVerifier:await derive(password,newSalt)});
+                  passwordList.push(target.name + "（" + target.studentNo + "）：" + password);
+                }
+                outcome = await post("/api/office/execute",{planId:plan.id,jitToken:plan.jitToken,credentials});
+              } else if (plan.type === "upload_forms" || plan.type === "upload_student_files") {
+                const body = new FormData();
+                body.append("planId", plan.id);
+                body.append("jitToken", plan.jitToken);
+                plannedFiles.forEach(file => body.append("file", file, file.name));
+                outcome = await api("/api/office/execute", { method: "POST", body });
+              } else outcome = await post("/api/office/execute", { planId: plan.id, jitToken: plan.jitToken });
+              if (!alive()) return;
+              progress.remove();
+              pendingOfficePlan = null;
+              pendingOfficeButton = null;
+              clearFile();
+              focusReplyTop(appendMessage({ role: "assistant", content: outcome.message + (temporaryPassword ? "\n\n本次临时密码（仅显示在此处）： " + temporaryPassword : "") + (passwordList ? "\n\n临时密码（请通过可信渠道交给对应学生）：\n" + passwordList.join("\n") : "") }));
+            } catch (error) {
+              progress.remove();
+              confirm.disabled = false;
+              focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
+            } finally { lockCard(false); if (pendingOfficePlan !== plan.id) confirm.disabled = true; playGirlBack(); releaseExecution(); attach.disabled = false; }
+          }, "btn");
+          pendingOfficeButton = confirm;
+          host.append(confirm);
+    };
     const handleOfficeSubmit = async (question, files) => {
       if (!question && !files.length) return;
       if (pendingOfficeButton) pendingOfficeButton.disabled = true;
@@ -991,7 +1043,7 @@ function mentorPage() {
         }
         const result = structuredRoster?.length
           ? { ...await post("/api/office/roster-preview", { rows: structuredRoster }), answer: "请逐行核对名单，选择班级后校验。" }
-          : await post("/api/office/plan", { question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistory.slice(-12) });
+          : await post("/api/office/plan", { editable: true, question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistory.slice(-12) });
         if (!alive()) return;
         officeHistory.push({ role: "user", content: question }, { role: "assistant", content: result.answer });
         if (officeHistory.length > 24) officeHistory = officeHistory.slice(-24);
@@ -1003,46 +1055,12 @@ function mentorPage() {
           clearFile();
           focusReplyTop(appendMessage({ role: "assistant", content: message }));
         }));
-        if (result.plan) {
-          pendingOfficePlan = result.plan.id;
-          const plannedFiles = files.slice();
-          const label = ["delete_students", "delete_counselors"].includes(result.plan.type) ? "移入回收站" :
-            result.plan.type === "send_notifications" ? "确认发送" : "确认执行";
-          const confirm = button(label, async () => {
-            if (pendingOfficePlan !== result.plan.id || confirm.disabled) return;
-            confirm.disabled = true;
-            const progress = appendMessage({ role: "assistant", content: "正在执行已确认的任务…" });
-            const releaseExecution = busy(form);
-            attach.disabled = true;
-            playGirlTyping(); scrollEnd();
-            try {
-              let outcome, temporaryPassword;
-              if (result.plan.type === "reset_password") {
-                temporaryPassword = randomHex(12);
-                const newSalt = randomHex(16), newVerifier = await derive(temporaryPassword, newSalt);
-                outcome = await post("/api/office/execute", { planId: result.plan.id, jitToken: result.plan.jitToken, newSalt, newVerifier });
-              } else if (result.plan.type === "upload_forms" || result.plan.type === "upload_student_files") {
-                const body = new FormData();
-                body.append("planId", result.plan.id);
-                body.append("jitToken", result.plan.jitToken);
-                plannedFiles.forEach(file => body.append("file", file, file.name));
-                outcome = await uploadWithProgress("/api/office/execute", body, progress.querySelector(".mentor-bubble") || progress);
-              } else outcome = await post("/api/office/execute", { planId: result.plan.id, jitToken: result.plan.jitToken });
-              if (!alive()) return;
-              progress.remove();
-              pendingOfficePlan = null;
-              pendingOfficeButton = null;
-              clearFile();
-              focusReplyTop(appendMessage({ role: "assistant", content: outcome.message + (temporaryPassword ? "\n\n本次临时密码（仅显示在此处）： " + temporaryPassword : "") }));
-            } catch (error) {
-              progress.remove();
-              confirm.disabled = false;
-              focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
-            } finally { playGirlBack(); releaseExecution(); attach.disabled = false; }
-          }, "btn");
-          pendingOfficeButton = confirm;
-          row.querySelector(".mentor-bubble").append(confirm);
-        }
+        if (result.draft) row.querySelector(".mentor-bubble").append(officeCardEditor({
+          draft: result.draft, catalog: result.catalog, files, make, post, alive,
+          invalidate: () => { if (pendingOfficeButton) pendingOfficeButton.disabled = true; pendingOfficePlan = null; },
+          onError: mentorErrorText, onPlan: mountOfficeConfirmation
+        }));
+        if (result.plan) mountOfficeConfirmation(row.querySelector(".mentor-bubble"), result.plan, files);
         focusReplyTop(row);
       } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }
       finally { playGirlBack(); release(); attach.disabled = false; }

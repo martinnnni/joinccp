@@ -75,6 +75,83 @@ function setup(t) {
   };
 }
 
+test("卡片先出现，补全内容后获得执行授权，缺失范围不默认全体", async t => {
+  const {db,call}=setup(t);
+  const result=await (await call("plan",{editable:true,question:"给甲一班发通知"})).json();
+  assert.equal(result.draft.type,"send_notifications");assert.deepEqual(result.draft.audience,{classId:2});
+  assert.equal(result.plan,null);
+  assert.equal(result.catalog.students.length,2);assert.ok(!result.catalog.grades.some(g=>g.id===3));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM office_plans").get().n,0);
+  const incomplete=await (await call("prepare",{action:result.draft})).json();
+  assert.ok(incomplete.validationErrors);assert.equal(incomplete.plan,null);
+  const missingScope=await (await call("prepare",{action:{type:"delete_students"}})).json();
+  assert.match(missingScope.validationErrors[0],/范围/);
+  const disguisedScope=await (await call("prepare",{action:{type:"delete_students",rows:[{}]}})).json();
+  assert.match(disguisedScope.validationErrors[0],/范围/);
+  const prepared=await (await call("prepare",{action:{...result.draft,title:"材料提醒",content:"请检查材料"}})).json();
+  assert.match(prepared.plan.preview,/测试甲.*测试乙/);
+  assert.doesNotMatch(prepared.plan.preview,/测试丙/);
+  assert.equal((await (await call("execute",{planId:prepared.plan.id,jitToken:prepared.plan.jitToken})).json()).count,2);
+  await assert.rejects(call("execute",{planId:prepared.plan.id,jitToken:prepared.plan.jitToken}),{status:409});
+});
+test("卡片准备仍拒绝越权，学生不能访问目录或准备接口",async t=>{
+  const {call,env}=setup(t);
+  await assert.rejects(call("prepare",{action:{type:"send_notifications",audience:{classId:3},title:"提醒",content:"测试"}}),{status:403});
+  await assert.rejects(call("prepare",{action:{type:"create_department",name:"学院"}}),{status:403});
+  await assert.rejects(call("prepare",{action:{type:"reset_password",student:"100011"}},{id:11,role:"student"}),{status:403});
+  await assert.rejects(officeRoutes(new Request("https://example.test/api/office/catalog"),env,"/api/office/catalog",{id:11,role:"student"}),{status:403});
+  const conflicting=await (await call("prepare",{action:{type:"send_notifications",audience:{classId:2,majorId:3},title:"提醒",content:"测试"}})).json();
+  assert.match(conflicting.validationErrors[0],/不一致/);
+});
+test("普通问题走问答接口，即使模型误判也不写操作计划",async t=>{
+  const {db,call,env}=setup(t);const prompts=[];
+  env.USER_AI_DAILY_LIMIT="1";
+  const day=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+  db.prepare("INSERT INTO mentor_usage(user_id,day,request_count) VALUES(?,?,?)").run(counselor.id,day,1000);
+  t.mock.method(globalThis,"fetch",async(_url,init)=>{
+    const payload=JSON.parse(init.body);prompts.push(payload.messages[0].content);
+    return Response.json({choices:[{message:{content:payload.response_format ? JSON.stringify({intent:"business",reason:"操作指南"}) : "请在常用工具里选择站内通知。"}}]});
+  });
+  const result=await (await call("plan",{editable:true,question:"怎么发送通知？"})).json();
+  assert.ok(result.answer);assert.equal(result.draft,undefined);
+  assert.ok(!prompts.some(p=>p.includes("你是中国民航大学理学院党员发展辅助系统的办公助理")));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM office_plans").get().n,0);
+});
+test("范围修改与批量重置使用真实学生快照，取消管理员和清除期限必须明确",async t=>{
+  const {db,call}=setup(t);
+  const update=await (await call("prepare",{action:{type:"update_students",audience:{classId:2},changes:{grade:"2027"}}})).json();
+  assert.match(update.plan.preview,/测试甲.*2027/);
+  await call("execute",{planId:update.plan.id,jitToken:update.plan.jitToken});
+  assert.equal(db.prepare("SELECT grade FROM profiles WHERE user_id=11").get().grade,"2027");
+  const reset=await (await call("prepare",{action:{type:"reset_passwords",audience:{classId:2}}})).json();
+  assert.deepEqual(reset.plan.targets.map(t=>t.studentNo),["100011","100012"]);
+  const credentials=reset.plan.targets.map(t=>({studentNo:t.studentNo,newSalt:"a".repeat(32),newVerifier:"b".repeat(64)}));
+  await call("execute",{planId:reset.plan.id,jitToken:reset.plan.jitToken,credentials});
+  assert.equal(db.prepare("SELECT must_change_password FROM users WHERE id=11").get().must_change_password,1);
+  assert.equal(db.prepare("SELECT must_change_password FROM users WHERE id=13").get().must_change_password,0);
+  db.exec("UPDATE classes SET monitor_user_id=11 WHERE id=2");
+  const monitor=await (await call("prepare",{action:{type:"set_monitor",classId:2,remove:true}})).json();
+  await call("execute",{planId:monitor.plan.id,jitToken:monitor.plan.jitToken});
+  assert.equal(db.prepare("SELECT monitor_user_id FROM classes WHERE id=2").get().monitor_user_id,null);
+  const deadline=await (await call("prepare",{action:{type:"set_deadline",materialId:1,all:true,deadline:""}})).json();
+  assert.match(deadline.validationErrors[0],/清除/);
+});
+test("模型异常时明确操作仍有可编辑卡片，草稿保留异构更新",async t=>{
+  const {call}=setup(t);
+  t.mock.method(globalThis,"fetch",async()=>Response.json({choices:[{message:{content:"broken-json"}}]}));
+  const result=await (await call("plan",{editable:true,question:"帮我给甲一班所有学生发送一条站内通知，内容我在卡片里面补充"})).json();
+  assert.equal(result.draft.type,"send_notifications");assert.deepEqual(result.draft.audience,{classId:2});
+});
+test("卡片可按班级审阅最新待审材料，且不会触碰其他年级",async t=>{
+  const {db,call}=setup(t);
+  db.exec("INSERT INTO checks(student_id,material_id,r2_key,filename) SELECT u.id,m.id,'checks/test/'||u.id,u.id||'.docx' FROM users u CROSS JOIN materials m WHERE u.id IN (11,12,13) AND m.id=(SELECT MIN(id) FROM materials)");
+  const result=await (await call("prepare",{action:{type:"review_materials",audience:{classId:2},status:"已通过"}})).json();
+  assert.match(result.plan.preview,/测试甲/);assert.doesNotMatch(result.plan.preview,/测试丙/);
+  await call("execute",{planId:result.plan.id,jitToken:result.plan.jitToken});
+  assert.equal(db.prepare("SELECT review_status FROM checks WHERE student_id=11").get().review_status,"已通过");
+  assert.equal(db.prepare("SELECT review_status FROM checks WHERE student_id=13").get().review_status,"待审阅");
+});
+
 test("站内信预览确定收件人，确认只发送一次，执行前复核院系", async t => {
   const { db, plan, execute } = setup(t);
   const action = { type: "send_notifications", audience: { grade: "2026" }, title: "材料提醒", content: "请核对材料。\n具体日期另行通知。" };

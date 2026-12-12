@@ -9,6 +9,7 @@ import { isPersonalQuestion, isSiteHelpQuestion, personalMatches, isSelfIdentity
 import { identifyMessages, parseIdentification, reviewMessages, parseReview, formatReview, redactSensitivePii } from "./mentor-review.js";
 import { isCurrentTimeQuestion, getCurrentTime } from "./mentor-time.js";
 import { officeMessages, parseOfficePlan } from "./office-agent.js";
+import { OFFICE_CARD_LABELS, OFFICE_READ_ACTIONS, officeRequestKind, seedOfficeCard } from "./office-cards.js";
 import { decideAgentPolicy, protectedMentorIntent } from "./agent-policy.js";
 import { FORM_SCHEMA, redactPhone, looksLikeActionRequest, isAccountDeletionRequest, isProxyRequest, studentActionMessages, parseStudentAction } from "./mentor-actions.js";
 
@@ -349,7 +350,7 @@ async function deepSeekContent(env, payload) {
 }
 const shanghaiToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 async function enforceUserAiQuota(env, user) {
-  if (!user) return;
+  if (!user || user.role === "counselor" || user.role === "admin") return;
   const limit = Number(env.USER_AI_DAILY_LIMIT || 120);
   if (!Number.isFinite(limit) || limit <= 0) return;
   const day = shanghaiToday();
@@ -490,7 +491,7 @@ export async function mentorRoutes(request, env, path, user, audit = {}) {
         decision.topSimilarity = relevant.length ? Math.max(...relevant.map(item => item.similarity)) : null;
         answer = clean(await deepSeekContent(env, { model: config.classifierModel, messages: chitchatMessages(question, config, relevant), stream: false, reasoning_effort: "none", max_tokens: 850 }), 4000);
       } else if (decision.route === "business" || decision.route === "advisory") {
-        const node = user ? await env.DB.prepare("SELECT name FROM nodes WHERE slug=?").bind(user.current_node_slug).first() : null;
+        const node = user?.current_node_slug ? await env.DB.prepare("SELECT name FROM nodes WHERE slug=?").bind(user.current_node_slug).first() : null;
         const messages = decision.route === "advisory"
           ? advisoryMessages(question, { stageSlug: user?.current_stage_slug, nodeName: node?.name || "", history })
           : modelMessages(question, decision.matches, { stageSlug: user?.current_stage_slug, nodeName: node?.name || "", history });
@@ -869,14 +870,14 @@ async function advanceStudents(env, user, data, approved = null, finish = null) 
 }
 
 async function deleteStudents(env, user, data, finish = null, ip = null) {
-  const ids = selectedIds(data.studentIds);
+  const ids = selectedIds(data.studentIds, finish ? 500 : 20);
   await Promise.all(ids.map(studentId => targetStudent(env, user, studentId)));
   await archiveUsers(env, user, ids, "student", finish, ip);
   return json({ ok: true, count: ids.length });
 }
 
 async function reviewChecks(env, user, data, finish = null) {
-  const ids = selectedIds(data.checkIds);
+  const ids = selectedIds(data.checkIds, finish ? 500 : 20);
   const status = clean(data.status, 20), note = clean(data.note, 500);
   assert(["已通过", "退回修改"].includes(status), "审阅状态无效");
   assert(status !== "退回修改" || note, "退回材料时请填写修改说明");
@@ -1450,7 +1451,7 @@ async function executeOfficeTask(env, user, plan, planId, ip = null) {
     case "set_monitor":
       await setMonitor(env, user, plan);
       await finish.run();
-      return { count, message: "已设置学生管理员。" };
+      return { count, message: plan.studentId === null ? "已取消班级管理员。" : "已设置学生管理员。" };
     case "set_deadline": {
       const scope = await resolveDeadlineScope(env, user, plan);
       await saveScopedDeadline(env, user, plan.materialId, scope, plan.deadline, finish);
@@ -1459,7 +1460,7 @@ async function executeOfficeTask(env, user, plan, planId, ip = null) {
   }
 }
 
-async function normalizeOfficeAction(env, user, action, files) {
+async function normalizeOfficeAction(env, user, action, files, { card = false } = {}) {
   const type = action.type;
   if (type === "list_submissions") {
     const student = action.student === undefined ? null : await officeStudent(env, user, action.student);
@@ -1497,7 +1498,7 @@ async function normalizeOfficeAction(env, user, action, files) {
     };
   }
   if (["delete_students", "send_notifications", "advance_students", "list_students"].includes(type)) {
-    const limit = ["send_notifications", "advance_students"].includes(type) ? 500 : 20;
+    const limit = card || ["send_notifications", "advance_students"].includes(type) ? 500 : 20;
     const students = await officeAudience(env, user, action, limit);
     if (type === "list_students") {
       if (!students.length) return { answer: "没有符合条件的学生。请核对筛选条件。" };
@@ -1525,7 +1526,7 @@ async function normalizeOfficeAction(env, user, action, files) {
     return { type, studentIds, approved: students.map(student => ({ id: student.id, stage: student.current_stage_slug })), preview: "将推进培养阶段并通知学生：\n" + lines.join("\n") };
   }
   if (type === "review_materials") {
-    assert(action.rows.length <= 20, "一次最多审阅 20 份材料");
+    assert(action.rows.length <= (card ? 500 : 20), "一次最多审阅 " + (card ? 500 : 20) + " 份材料");
     const status = clean(action.status, 20), note = clean(action.note, 500);
     assert(["已通过", "退回修改"].includes(status) && (status !== "退回修改" || note), "请指定审阅结果，退回时须提供修改说明");
     const rows = [];
@@ -1536,7 +1537,7 @@ async function normalizeOfficeAction(env, user, action, files) {
       assert(check?.review_status === "待审阅", studentLabel(student) + "没有待审阅的「" + materialName + "」", 409);
       rows.push({ id: check.id, label: studentLabel(student) + " / " + materialName + " / " + check.filename });
     }
-    const checkIds = selectedIds(rows.map(row => row.id));
+    const checkIds = selectedIds(rows.map(row => row.id), card ? 500 : 20);
     return { type, checkIds, status, note, preview: "审阅结果：" + status + (note ? "\n说明：" + note : "") +
       "\n以下学生将收到站内通知：\n" + rows.map(row => row.label).join("\n") };
   }
@@ -1574,6 +1575,7 @@ async function normalizeOfficeAction(env, user, action, files) {
       const classId = id(action.classId);
       const cls = await env.DB.prepare("SELECT c.id,c.name,c.major_id,m.grade_id FROM classes c LEFT JOIN majors m ON m.id=c.major_id WHERE c.id=?").bind(classId).first();
       assert(cls && (user.role === "admin" || cls.grade_id === user.grade_id), "班级不存在或不在管理范围内", 404);
+      if (action.remove === true) return { type, classId, studentId: null, preview: "将取消「" + cls.name + "」的学生管理员。" };
       const student = await officeStudent(env, user, action.student);
       assert(student.class_id === classId, "该学生不属于所选班级", 409);
       return { type, classId, studentId: student.id, studentNo: student.student_no, preview: "将把 " + student.name + "（" + student.student_no + "）设为「" + cls.name + "」的学生管理员。" };
@@ -1609,8 +1611,13 @@ async function normalizeOfficeAction(env, user, action, files) {
     const student = await officeStudent(env, user, action.student);
     return { type, studentId: student.id, studentNo: student.student_no, preview: "将重置 " + student.name + "（" + student.student_no + "）的密码，并退出该账号所有已登录设备。确认后生成一次性显示的随机临时密码。" };
   }
+  if (type === "reset_passwords") {
+    const students = await officeAudience(env, user, action, 50);
+    assert(students.length && students.length <= 50, "一次请选择 1 至 50 名学生重置密码");
+    return { type, targets: students.map(s => ({ id: s.id, studentNo: s.student_no, name: s.name })), preview: "将重置以下学生的密码并退出其所有登录设备。临时密码仅在确认后显示，首次登录必须修改。\n" + students.map(studentLabel).join("、") };
+  }
   if (type === "update_students") {
-    assert(action.rows.length <= 20, "一次最多更新 20 名学生");
+    assert(action.rows.length <= (card ? 500 : 20), "一次最多更新 " + (card ? 500 : 20) + " 名学生");
     const rows = [];
     for (const item of action.rows) {
       const student = await officeStudent(env, user, item.student);
@@ -1679,7 +1686,76 @@ async function saveOfficePlan(env, user, action) {
   await env.DB.prepare("INSERT INTO office_plans(id,user_id,action_type,payload_json,expires_at,jit_version) VALUES(?,?,?,?,?,1)")
     .bind(planId, user.id, action.type, payloadJson, expiresAt).run();
   const jitToken = await hmac(secret, "office-jit:v1:" + user.id + ":" + planId + ":" + action.type + ":" + await sha256(payloadJson) + ":" + expiresAt);
-  return { id: planId, type: action.type, preview: action.preview, expiresInMinutes: 15, jitToken };
+  return { id: planId, type: action.type, preview: action.preview, expiresInMinutes: 15, jitToken,
+    ...(action.type === "reset_passwords" ? { targets: action.targets } : {}) };
+}
+
+async function officeCatalog(env, user) {
+  const scoped = (sql, tail) => user.role === "admin" ? env.DB.prepare(sql).all() : env.DB.prepare(sql + tail).bind(user.grade_id).all();
+  const [stages, materials, colleges, grades, majors, classes, students] = await Promise.all([
+    env.DB.prepare("SELECT slug,name FROM stages ORDER BY position").all(),
+    env.DB.prepare("SELECT id,name,stage_slug FROM materials ORDER BY id").all(),
+    scoped("SELECT id,name FROM departments", " WHERE id IN (SELECT college_id FROM grades WHERE id=?)"),
+    scoped("SELECT id,college_id,name FROM grades", " WHERE id=?"),
+    scoped("SELECT id,college_id,grade_id,name FROM majors", " WHERE grade_id=?"),
+    scoped("SELECT id,major_id,name FROM classes", " WHERE major_id IN (SELECT id FROM majors WHERE grade_id=?)"),
+    scoped("SELECT u.id,u.class_id,p.name,p.student_no,p.current_stage_slug FROM users u JOIN profiles p ON p.user_id=u.id WHERE u.role='student' AND u.deleted_at IS NULL", " AND u.class_id IN (SELECT c.id FROM classes c JOIN majors m ON m.id=c.major_id WHERE m.grade_id=?)")
+  ]);
+  return { stages: stages.results, materials: materials.results, colleges: colleges.results, grades: grades.results,
+    majors: majors.results, classes: classes.results, students: students.results,
+    actions: Object.fromEntries(Object.entries(OFFICE_CARD_LABELS).filter(([action]) => decideAgentPolicy({ role: user.role, capability: "office.tool", action, actorId: user.id }).allowed)) };
+}
+
+// A draft grants no authority. Only a scoped, validated snapshot receives an executable JIT token.
+async function prepareOfficeCard(env, user, action, files) {
+  const type = action.type;
+  const scopeWrites = ["send_notifications", "delete_students", "advance_students", "reset_passwords", "update_students", "review_materials"];
+  if (scopeWrites.includes(type) && !(["update_students", "review_materials"].includes(type) && Array.isArray(action.rows) && action.rows.length)) {
+    assert(action.students?.length || action.audience && (action.audience.all === true || ["classId", "majorId", "gradeId", "stageSlug", "grade"].some(k => action.audience[k] !== undefined && action.audience[k] !== "")), "请先选择操作范围或具体学生");
+  }
+  if (action.audience?.classId !== undefined) {
+    const cls = await env.DB.prepare("SELECT c.major_id,m.grade_id FROM classes c JOIN majors m ON m.id=c.major_id WHERE c.id=?").bind(id(action.audience.classId)).first();
+    assert(cls, "班级不存在",404);
+    assert((!action.audience.majorId || id(action.audience.majorId) === cls.major_id) && (!action.audience.gradeId || id(action.audience.gradeId) === cls.grade_id), "所选班级与专业或年级不一致");
+    delete action.audience.majorId; delete action.audience.gradeId;
+  } else if (action.audience?.majorId !== undefined && action.audience?.gradeId !== undefined) {
+    const major = await env.DB.prepare("SELECT grade_id FROM majors WHERE id=?").bind(id(action.audience.majorId)).first();
+    assert(major && major.grade_id === id(action.audience.gradeId), "所选专业与年级不一致");
+    delete action.audience.gradeId;
+  }
+  if (type === "register_students") {
+    const cls = await env.DB.prepare("SELECT c.id,c.name,m.grade_id FROM classes c JOIN majors m ON m.id=c.major_id WHERE c.id=?").bind(id(action.classId)).first();
+    assert(cls && (user.role === "admin" || cls.grade_id === user.grade_id), "班级不存在或不在管理范围内", 403);
+    const roster = await inspectStudentRoster(env, action.students);
+    assert(roster.every(r => !r.issues.length), roster.filter(r => r.issues.length).map(r => "第 " + r.line + " 行：" + r.issues.join("；")).join("\n"));
+    return { type, classId: cls.id, students: roster.map(({name, studentNo}) => ({name, studentNo})), preview: "将在「" + cls.name + "」登记以下学生，初始密码为 cauc+学号，首次登录须修改：\n" + roster.map(s => s.name + "（" + s.studentNo + "）").join("、") };
+  }
+  if (type === "set_deadline") {
+    assert(action.clearDeadline === true || clean(action.deadline), "请选择截止日期，或明确选择清除截止时间");
+    assert(action.all === true || action.classId || action.majorId || action.gradeId, "请选择截止时间的适用范围");
+    if (action.clearDeadline === true) action.deadline = "";
+  }
+  if (type === "update_students" && !action.rows?.length) {
+    assert(action.changes && typeof action.changes === "object" && Object.keys(action.changes).length, "请选择要更新的字段和内容");
+    const students = await officeAudience(env, user, action, 500);
+    assert(students.length && students.length <= 500, "一次请选择 1 至 500 名学生更新档案");
+    action.rows = students.map(s => ({ ...action.changes, student: s.student_no }));
+  }
+  if (type === "review_materials" && !action.rows?.length) {
+    const students = await officeAudience(env, user, action, 500);
+    assert(students.length && students.length <= 500, "请选择 1 至 500 名学生");
+    const found = await env.DB.prepare("SELECT p.student_no,m.name AS material_name FROM checks c JOIN profiles p ON p.user_id=c.student_id JOIN materials m ON m.id=c.material_id WHERE c.student_id IN (SELECT value FROM json_each(?)) AND c.review_status='待审阅' AND c.id=(SELECT MAX(x.id) FROM checks x WHERE x.student_id=c.student_id AND x.material_id=c.material_id)" + (action.materialName ? " AND m.name=?" : "") + " ORDER BY c.id LIMIT 501")
+      .bind(JSON.stringify(students.map(s => s.id)), ...(action.materialName ? [clean(action.materialName, 100)] : [])).all();
+    assert(found.results.length, "所选范围没有符合条件的待审阅材料");
+    action.rows = found.results.map(r => ({ student: r.student_no, materialName: r.material_name }));
+  }
+  // Strict parser validates all row shapes before the existing normalizer uses them.
+  if (!["reset_passwords", "delete_students", "advance_students", "review_materials", "update_students", "set_deadline", "set_monitor"].includes(type)) {
+    try { action = parseOfficePlan(JSON.stringify({reply:"",action})).action; }
+    catch(error) { throw new HttpError(400,error.message); }
+  }
+  if (["review_materials", "update_students"].includes(type)) assert(Array.isArray(action.rows) && action.rows.length > 0 && action.rows.every(r => r && typeof r === "object"), "请填写有效的操作清单");
+  return normalizeOfficeAction(env, user, action, files, {card:true});
 }
 
 export async function inspectStudentRoster(env, rows) {
@@ -1712,6 +1788,19 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
   if (!path.startsWith("/api/office/")) return null;
   enforceAgentPolicy(user, "office.agent", audit);
   assert(officeAgentEnabled(env), "办公助理已暂时关闭", 403);
+  if (path === "/api/office/catalog" && request.method === "GET") return json({ ok: true, catalog: await officeCatalog(env, user) });
+  if (path === "/api/office/prepare" && request.method === "POST") {
+    const data = await bodyJson(request);
+    enforceAgentPolicy(user, "office.tool", audit, data.action?.type);
+    const files = Array.isArray(data.files) ? data.files.slice(0, 11).map(f => ({name: clean(f?.name, 150)})) : [];
+    try {
+      const normalized = await prepareOfficeCard(env, user, structuredClone(data.action), files);
+      return json(normalized.answer ? {ok:true,answer:normalized.answer} : {ok:true,plan:await saveOfficePlan(env,user,normalized)});
+    } catch (error) {
+      if (error instanceof HttpError && [400,404,409].includes(error.status)) return json({ok:true,plan:null,validationErrors:[error.message]});
+      throw error;
+    }
+  }
   if (path === "/api/office/roster-preview" && request.method === "POST") {
     enforceAgentPolicy(user, "office.tool", audit, "register_students");
     const data = await bodyJson(request);
@@ -1733,32 +1822,46 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
     assert(question || documentText || files.length, "请描述任务或上传文件");
     if (isIdentityQuestion(question)) return json({ ok: true, answer: "我是中国民航大学理学院独立开发的党员发展辅助系统。作为办公助理，我可以帮你整理和执行已确认的站内任务。", plan: null });
     if (isCurrentTimeQuestion(question)) return json({ ok: true, answer: getCurrentTime(), plan: null });
-    if (files.length && !question && !history.some(item => item?.role === "user" && item.content?.trim?.())) {
+    const answerQuestion = () => mentorRoutes(new Request(new URL("/api/mentor/chat",request.url), {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({question,history})}),env,"/api/mentor/chat",user,audit);
+    if (data.editable === true && officeRequestKind(question) === "question" && !/(?:哪些|多少|查询|查看).*(?:学生|辅导员|已交|未交|待审|提交记录)/.test(question)) return answerQuestion();
+    const fallbackCard = async () => {
+      const scoped = await officeCatalog(env,user), draft = seedOfficeCard(question,scoped,files);
+      if(draft.type) enforceAgentPolicy(user,"office.tool",audit,draft.type);
+      return json({ok:true,answer:"请在操作卡片中核对并补充。",draft,catalog:scoped,plan:null});
+    };
+    if (data.editable === true && !documentText && (!question && files.length || question.length <= 18 && officeRequestKind(question) === "operation")) return fallbackCard();
+    if (!data.editable && files.length && !question && !history.some(item => item?.role === "user" && item.content?.trim?.())) {
       return json({ ok: true, answer: "附件已选好。请告诉我要怎样处理，例如归档到某位学生的材料，或放入某个阶段的资料下载区。", plan: null });
     }
     assert(env.DEEPSEEK_API_KEY, "办公助理尚未配置 AI 服务", 503);
     assert(files.length <= 10, "一次最多上传 10 个文件");
-    await enforceUserAiQuota(env, user);
-    const catalog = {
-      stages: (await env.DB.prepare("SELECT slug,name FROM stages ORDER BY position").all()).results,
-      materials: (await env.DB.prepare("SELECT id,name,stage_slug FROM materials ORDER BY id").all()).results,
-      colleges: (await env.DB.prepare("SELECT id,name FROM departments ORDER BY name").all()).results,
-      grades: (await env.DB.prepare("SELECT id,college_id,name FROM grades ORDER BY id").all()).results,
-      majors: user.role === "admin" ? (await env.DB.prepare("SELECT id,college_id,grade_id,name FROM majors ORDER BY id").all()).results :
-        (await env.DB.prepare("SELECT id,college_id,grade_id,name FROM majors WHERE grade_id=?").bind(user.grade_id).all()).results,
-      classes: user.role === "admin" ? (await env.DB.prepare("SELECT id,major_id,name FROM classes ORDER BY id").all()).results :
-        (await env.DB.prepare("SELECT id,major_id,name FROM classes WHERE major_id IN (SELECT id FROM majors WHERE grade_id=?)").bind(user.grade_id).all()).results
-    };
+    const catalog = await officeCatalog(env,user);
     const references = retrieve(question).filter(item => item.similarity >= mentorConfig(env).similarityThreshold).slice(0, 3);
-    const raw = await deepSeekContent(env, { model: "deepseek-flash", messages: officeMessages(question, documentText, files, user.role, catalog, history, references), response_format: { type: "json_object" }, reasoning_effort: "none", stream: false, max_tokens: 2800, temperature: 0.1 });
+    let raw;
+    try { raw = await deepSeekContent(env, { model: "deepseek-flash", messages: officeMessages(question, documentText, files, user.role, catalog, history, references, {editable: data.editable === true}), response_format: { type: "json_object" }, reasoning_effort: "none", stream: false, max_tokens: 2800, temperature: 0.1 }); }
+    catch(error) { if(data.editable === true && officeRequestKind(question) === "operation") return fallbackCard(); throw error; }
     let parsed;
-    try { parsed = parseOfficePlan(raw); } catch (error) { return json({ ok: true, answer: error.message + "。请补充具体信息。", plan: null }); }
-    if (!parsed.action) return json({ ok: true, answer: parsed.reply, plan: null });
+    try { parsed = parseOfficePlan(raw, {partial:data.editable === true}); } catch (error) {
+      if (data.editable === true && officeRequestKind(question) === "operation") {
+        return fallbackCard();
+      }
+      if (data.editable === true) throw new HttpError(502,"办公助理返回格式无效");
+      return json({ ok: true, answer: error.message + "。请补充具体信息。", plan: null });
+    }
+    if (data.editable === true && officeRequestKind(question) === "question" && parsed.action && !OFFICE_READ_ACTIONS.has(parsed.action.type)) {
+      return mentorRoutes(new Request(new URL("/api/mentor/chat",request.url), {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({question,history})}),env,"/api/mentor/chat",user,audit);
+    }
+    if (data.editable === true && !parsed.action && officeRequestKind(question) === "operation") parsed.action = seedOfficeCard(question);
+    if (!parsed.action) return data.editable === true ? answerQuestion() : json({ ok: true, answer: parsed.reply, plan: null });
     const proposed = decideAgentPolicy({ role: user.role, capability: "office.tool", action: parsed.action.type, actorId: user.id });
     if (!proposed.allowed) {
       audit.policyDecision = "deny"; audit.policyReason = proposed.reason;
       audit.action = "pep_deny"; audit.targets = "office.tool:" + parsed.action.type;
       return json({ ok: true, answer: proposed.reason === "admin_only" ? "仅管理员可执行此操作。" : "当前角色无权执行该操作。", plan: null });
+    }
+    if (data.editable === true && !OFFICE_READ_ACTIONS.has(parsed.action.type)) {
+      const scoped = await officeCatalog(env,user);
+      return json({ok:true,answer:"操作卡片已准备好，请核对范围和内容。",draft:seedOfficeCard(question,scoped,files,parsed.action),catalog:scoped,plan:null});
     }
     if (parsed.action.type === "register_students") {
       const rows = await inspectStudentRoster(env, parsed.action.students);
@@ -1836,6 +1939,22 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
         }
         await env.DB.batch(statements);
         result = { count: plan.rows.length, message: "已更新 " + plan.rows.length + " 名学生的档案。" };
+      } else if (plan.type === "reset_passwords") {
+        requireSecret(env);
+        assert(Array.isArray(data.credentials) && data.credentials.length === plan.targets.length, "临时密码数量与预览不一致");
+        const statements = [];
+        for (const target of plan.targets) {
+          const student = await targetStudent(env,user,target.id);
+          assert(student.student_no === target.studentNo, "学生信息已变化，请重新预览",409);
+          const matches = data.credentials.filter(c => c.studentNo === target.studentNo);
+          assert(matches.length === 1 && validHex(matches[0].newSalt,32) && validHex(matches[0].newVerifier,64), "临时密码资料无效");
+          const credential = matches[0], verifier = await hmac(env.AUTH_PEPPER,student.student_no.toLowerCase()+":"+credential.newVerifier);
+          statements.push(env.DB.prepare("UPDATE users SET password_salt=?,password_verifier=?,must_change_password=1,reset_password=1 WHERE id=?").bind(credential.newSalt,verifier,student.id));
+          statements.push(env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(student.id));
+        }
+        result = {count:plan.targets.length,message:"已重置所选学生密码并退出原有会话，首次登录必须修改。"};
+        statements.push(env.DB.prepare("UPDATE office_plans SET status='done',result_json=? WHERE id=?").bind(JSON.stringify(result),planId));
+        await env.DB.batch(statements);
       } else if (plan.type === "reset_password") {
         requireSecret(env);
         const student = await targetStudent(env, user, plan.studentId);

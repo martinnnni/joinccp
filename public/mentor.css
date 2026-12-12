@@ -410,3 +410,21 @@
 
 .mentor-plan-preview { margin-top: 10px; padding: 10px 12px; border: 1px solid rgba(165, 31, 45, .22); border-radius: 8px; background: #fffafa; color: var(--mentor-ink, #1c1c1c); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mentor-bubble .btn { margin-top: 10px; }
+
+.office-task-card { width: 100%; min-width: 0; margin-top: 16px; padding: 18px 0 4px; border-top: 1px solid var(--mentor-line, #ddd4d5); white-space: normal; }
+.office-task-card h3 { margin: 0 0 16px; font-size: 18px; font-weight: 650; line-height: 1.4; }
+.office-task-fields { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px; min-width: 0; margin-top: 14px; }
+.office-task-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; color: #383133; font-size: 13px; line-height: 1.6; }
+.office-task-field > span { font-weight: 600; }
+.office-task-card :is(input,select,textarea) { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; padding: 10px 11px; border: 1px solid #c9bfc1; border-radius: 8px; background: #fff; color: #272124; font: inherit; line-height: 1.5; caret-color: #a51f2d; }
+.office-task-card textarea { min-height: 96px; resize: vertical; }
+.office-task-card :is(input,select,textarea,button):focus-visible { outline: 2px solid #a51f2d; outline-offset: 3px; }
+.office-task-wide { grid-column: 1 / -1; }
+.office-task-row { padding: 12px 0; border-bottom: 1px solid #e4dcdd; }
+.office-task-row .btn { justify-self: start; }
+.office-task-hint { margin: 14px 0 0; color: #686064; font-size: 12px; line-height: 1.7; }
+.office-task-feedback { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.office-task-feedback.has-error { color: #a51f2d; }
+.office-task-preview { padding: 14px 0; margin: 14px 0 0; border-top: 1px solid #ddd4d5; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
+.office-task-result { min-width: 0; }
+@media (max-width: 600px) { .office-task-fields { grid-template-columns: minmax(0,1fr); } .office-task-card { padding-top: 14px; } }
