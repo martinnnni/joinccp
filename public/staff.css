@@ -188,6 +188,44 @@
 .hierarchy-material-list .badge { flex-shrink: 0; }
 .material-state { font-size: 12px; padding: 4px 9px; border-radius: 5px; }
 .material-state.submitted { background: #f5f3f4; color: #6b5f64; border-color: #e6dfe2; }
+
+/* 管理体系提高层级、表单和状态对比，便于连续核对多名学生。 */
+.view-hierarchy .hierarchy-grade { border-color: #bca4ac; }
+.view-hierarchy .hierarchy-grade > summary { background: #8f1a28; color: #fff; }
+.view-hierarchy .hierarchy-grade > summary > .small { color: #fff1f3; }
+.view-hierarchy .hierarchy-grade > summary::before { border-color: #fff; }
+.view-hierarchy .hierarchy-major > summary { background: #ead7de; color: #4a1f2c; border-bottom: 1px solid #c6a5b0; }
+.view-hierarchy .hierarchy-major > summary > .small { color: #5e3644; }
+.view-hierarchy .hierarchy-class > summary { background: #e7ebf0; color: #253143; border-bottom: 1px solid #b8c1cd; }
+.view-hierarchy .hierarchy-class > summary > .small { color: #414d5e; }
+.view-hierarchy .hierarchy-major > summary:hover { background: #dfc2cd; }
+.view-hierarchy .hierarchy-class > summary:hover { background: #d9e0e9; }
+.view-hierarchy .hierarchy-students { padding-top: 0; }
+.view-hierarchy .hierarchy-students > .hierarchy-member { padding: 26px 20px; border-color: #b9c0ca; background: #fff; }
+.view-hierarchy .hierarchy-students > .hierarchy-member:nth-child(even) { background: #eef2f6; }
+.view-hierarchy .hierarchy-student-name { color: #1b2029; }
+.hierarchy-member-identity > .hierarchy-member-meta { color: #45404b; font-size: 14px; }
+.hierarchy-member-name-line > .badge.developing { color: #334155; background: #e7edf3; border-color: #a8b4c3; }
+.hierarchy-status-count { color: #8c142b; background: #fbe3e8; border: 1px solid #cf8b9a; font-weight: 600; }
+.hierarchy-status-count.complete { color: #245c36; background: #e9f4ec; border-color: #8fb59b; }
+.hierarchy-report-count { color: #75283c; font-size: 13px; font-weight: 500; }
+.hierarchy-action > summary { color: #472333; background: #f0e3e8; border-color: #b58c9a; font-weight: 600; }
+.hierarchy-action > summary:hover { background: #e5cdd6; border-color: #956677; }
+.hierarchy-action[open] > summary { color: #fff; background: #713443; border-color: #713443; }
+.hierarchy-action[open] > summary::marker { color: #fff; }
+.hierarchy-action > .form-grid, .hierarchy-materials { border-color: #a98c96; background: #fff; }
+.hierarchy-progress .field > span { color: #30232c; font-weight: 600; }
+.hierarchy-progress select { color: #20242c; border-color: #929ba7; background-color: #fff; }
+.hierarchy-result-count, .hierarchy-materials > .small { color: #4c4249; }
+.view-hierarchy .hierarchy-material-list > li { padding: 14px 12px; border-color: #b9c0ca; }
+.view-hierarchy .hierarchy-material-list > li:nth-child(even) { background: #edf1f5; }
+.view-hierarchy .hierarchy-material-list > li:last-child { padding-bottom: 14px; }
+.hierarchy-material-list strong { color: #252a33; font-size: 15px; font-weight: 600; }
+.hierarchy-material-list .small { color: #51444c; }
+.material-state { font-size: 13px; font-weight: 600; }
+.material-state.submitted { color: #694400; background: #fff0cb; border-color: #ad852c; }
+.material-state.missing { color: #8f1026; background: #fde4e7; border-color: #bb5365; }
+.material-state.done { color: #215a30; background: #e8f3e9; border-color: #6c9b73; }
 @media (max-width: 700px) {
   .hierarchy-search { grid-template-columns: minmax(0, 1fr); padding: 18px 16px; gap: 10px; margin-bottom: 20px; }
   .hierarchy-result-count { margin: 0; font-size: 12px; }
@@ -196,7 +234,7 @@
   .view-hierarchy .hierarchy-major > summary { padding: 16px 16px 16px 24px; }
   .view-hierarchy .hierarchy-class > summary { padding: 14px 16px 14px 32px; }
   .view-hierarchy .hierarchy-students { padding: 0 16px 6px; }
-  .view-hierarchy .hierarchy-students > .hierarchy-member { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 22px 0; }
+  .view-hierarchy .hierarchy-students > .hierarchy-member { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 22px 12px; }
   .hierarchy-member-controls { justify-self: start; padding: 0; }
   .hierarchy-member-controls > .secondary { min-height: 44px; padding: 10px 14px; }
   .hierarchy-member-panels { grid-template-columns: minmax(0, 1fr); gap: 10px; }
