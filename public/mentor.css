@@ -412,9 +412,6 @@
 .mentor-bubble .btn { margin-top: 10px; }
 
 /* Office tasks use the same warm white, fine rules and wine-red controls as the staff workspace. */
-.office-agent .mentor-hero { position: relative; inset: auto; flex: 0 0 196px; width: 100%; }
-.office-agent .mentor-thread { padding-top: 20px; }
-.office-agent.hero-collapsed .mentor-thread { padding-top: 58px; }
 .mentor-row.office-task-message { width: 100%; }
 .mentor-row.office-task-message > .mentor-bubble { flex: 1 1 0; width: 0; }
 .office-task-card { container-type: inline-size; box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; margin-top: 16px; padding: 20px; border: 1px solid var(--line-strong, #d3c8c9); border-radius: 14px; background: var(--surface, #fff); color: var(--ink, #1c1517); white-space: normal; overflow-wrap: anywhere; }
@@ -474,10 +471,4 @@
   .office-task-card :is(input:not([type="file"]),select,textarea) { font-size: 16px; }
   .office-task-scope { padding: 12px; }
   .office-task-card .btn { min-height: 46px; }
-}
-@media (max-height: 560px) and (max-width: 1024px) {
-  .office-agent .mentor-hero { flex-basis: 124px; }
-  .office-agent .mentor-girl { width: 64px; height: 82px; }
-  .office-agent .mentor-titlebox { top: 66px; min-width: 180px; padding: 12px 22px 8px; }
-  .office-agent .mentor-titlebox strong { font-size: 13px; }
 }
