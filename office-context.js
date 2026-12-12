@@ -1,6 +1,20 @@
 import { parseOfficePlan } from "./office-agent.js";
 
 export const OFFICE_HISTORY_TURNS = 24;
+export function isOfficeCancellation(question) {
+  const text=String(question||"").trim().replace(/[\s，,。.!！?？]/g,"");
+  if (/^(?:cancel(?:it|that|this|thetask|theoperation)?|nevermind|don'?tdelete)$/i.test(text)) return true;
+  return /^(?:算了|不用了|不要了|(?:取消|撤销|停止)(?:(?:刚才|上面|这次|这个|当前|待确认)的?)?(?:操作|任务|预览|删除|发送|执行)?(?:了|吧)?|(?:先|暂时)?(?:不|别|不要|不用)(?:删|删除|发|发送|提交|上传|登记|注册|重置|推进|执行|操作)(?:这些学生|这些账号|他们|学生|账号)?(?:了|吧)?)(?:谢谢)?$/.test(text);
+}
+export function officeConversationReply(question, context) {
+  if (/[?？]/.test(String(question||""))) return null;
+  const text=String(question||"").trim().replace(/[\s，,。.!！]/g,"");
+  if (/^(?:谢谢(?:你|了)?|多谢|辛苦了|感谢|thanks|thankyou)$/i.test(text)) return "不客气。有新的事项，继续告诉我就好。";
+  if (/^(?:你好|您好|hi|hello)$/i.test(text)) return "你好，我是办公助理。你可以直接描述要办理的事项，也可以询问系统使用方法。";
+  if (/^(?:好(?:的|了)?|嗯(?:嗯)?|收到|明白(?:了)?|知道了|了解(?:了)?|ok|okay)$/i.test(text)) return context && context.status!=="executed" ? "好的。需要调整时可以直接修改操作卡片；实际执行仍需核对预览并点击确认。" : "好的。有新的事项，继续告诉我就好。";
+  if (/^(?:确认(?:执行)?|执行吧|开始吧|继续|继续吧|就这样|可以了)$/i.test(text)) return context && context.status!=="executed" ? "请在原操作卡片中核对预览，再点击确认执行。聊天中的确认不会直接执行操作。" : "目前没有待确认的操作卡片。请描述接下来要办理的事项。";
+  return null;
+}
 export function officeHistoryWindow(history) {
   const result = [];
   let remaining = 18000;

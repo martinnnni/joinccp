@@ -14,7 +14,7 @@ import { typeReplyHtml } from "./typed-reply.js";
 import { authStory } from "./auth-story.js";
 import { hierarchyWorkspace } from "./hierarchy.js";
 import { officeCardEditor } from "./office-card.js";
-import { officeContextSnapshot, officeHistoryWindow } from "../office-context.js";
+import { officeContextSnapshot, officeHistoryWindow, isOfficeCancellation } from "../office-context.js";
 
 const root = document.getElementById("app");
 const navigation = document.getElementById("navigation");
@@ -1022,9 +1022,8 @@ function mentorPage() {
     const handleOfficeSubmit = async (question, files) => {
       if (!question && !files.length) return;
       const session=officeSession;
+      const priorButton=pendingOfficeButton, priorPlan=pendingOfficePlan;
       if (pendingOfficeButton) pendingOfficeButton.disabled = true;
-      pendingOfficeButton = null;
-      pendingOfficePlan = null;
       userReading = false;
       if (log.contains(empty)) empty.remove();
       appendMessage({ role: "user", content: question + (files.length ? "\n附件：" + files.map(file => file.name).join("、") : "") });
@@ -1035,8 +1034,9 @@ function mentorPage() {
       try {
         let documentText = "";
         let structuredRoster = null;
+        const cancelling=isOfficeCancellation(question);
         const task = [...officeHistory.filter(item => item.role === "user").slice(-2).map(item => item.content), question].join("\n");
-        if (files.length && !/归档|资料下载|上传.*表格/.test(question) &&
+        if (!cancelling && files.length && !/归档|资料下载|上传.*表格/.test(question) &&
           (/名单|登记|注册|添加辅导员|删除|群发|收件人|站内信|推进|审阅|更新|修改|导入/.test(task) ||
           files.every(file => /\.(xlsx|csv|txt)$/i.test(file.name)) && !/上传|归档|资料下载/.test(task))) {
           for (const file of files) {
@@ -1057,6 +1057,17 @@ function mentorPage() {
           ? { ...await post("/api/office/roster-preview", { rows: structuredRoster }), answer: "请逐行核对名单，选择班级后校验。" }
           : await post("/api/office/plan", { editable: true, question, documentText: documentText.slice(0, 25000), files: files.map(file => ({ name: file.name })), history: officeHistoryWindow(officeHistory), context:officeContext });
         if (!alive() || session!==officeSession) return;
+        if(result.cancelled) {
+          if(pendingOfficeButton)pendingOfficeButton.disabled=true;
+          officeContext=null;pendingOfficePlan=null;pendingOfficeButton=null;clearFile();
+          log.querySelectorAll(".office-task-card").forEach(card=>card.dispatchEvent(new Event("office-cancel")));
+          log.querySelectorAll(".office-roster input,.office-roster select,.office-roster button").forEach(control=>control.disabled=true);
+        }
+        else if(!result.draft && !result.roster && !result.plan && priorButton && pendingOfficePlan===priorPlan) priorButton.disabled=false;
+        if(result.draft || result.roster) {
+          if(pendingOfficeButton)pendingOfficeButton.disabled=true;
+          pendingOfficePlan=null;pendingOfficeButton=null;
+        }
         officeHistory.push({ role: "user", content: question }, { role: "assistant", content: result.answer });
         officeHistory = officeHistoryWindow(officeHistory);
         loading.remove();
@@ -1079,7 +1090,10 @@ function mentorPage() {
         }
         if (result.plan) mountOfficeConfirmation(row.querySelector(".mentor-bubble"), result.plan, files);
         focusReplyTop(row);
-      } catch (error) { loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) })); }
+      } catch (error) {
+        if(session===officeSession && !isOfficeCancellation(question) && priorButton && pendingOfficePlan===priorPlan)priorButton.disabled=false;
+        loading.remove(); focusReplyTop(appendMessage({ role: "assistant", content: mentorErrorText(error) }));
+      }
       finally { playGirlBack(); release(); attach.disabled = false; }
     };
     form.addEventListener("submit", async event => {

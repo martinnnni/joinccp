@@ -2,7 +2,7 @@ import { OFFICE_CARD_LABELS } from "../office-cards.js";
 
 // Drafts are editable UI state. The server creates a fresh immutable authorization only after preview.
 export function officeCardEditor({ draft, catalog, files = [], make, post, onPlan, invalidate, onError, alive, onContext = () => {} }) {
-  let action = structuredClone(draft), revision = 0, attachments = files.slice(), sending = false;
+  let action = structuredClone(draft), revision = 0, attachments = files.slice(), sending = false, cancelled = false;
   const host = make("section", {className:"office-task-card", "aria-label":"可编辑操作卡片"});
   const body = make("div", {className:"office-task-fields"});
   const feedback = make("div", {className:"office-task-feedback", role:"status", "aria-live":"polite"});
@@ -11,6 +11,12 @@ export function officeCardEditor({ draft, catalog, files = [], make, post, onPla
   const status = make("span",{className:"office-task-status",text:"待完善"});
   const sync = state => { host.dataset.state=state; status.textContent=({editing:"待完善",prepared:"待确认",executed:"已完成",failed:"待重试"})[state];onContext({action,status:state}); };
   const changed = () => { revision++; invalidate(); preview.replaceChildren(); feedback.textContent = ""; feedback.classList.remove("has-error");sync("editing"); };
+  host.addEventListener("office-cancel",()=>{
+    if(host.dataset.state==="executed")return;
+    cancelled=true;revision++;host.dataset.state="cancelled";status.textContent="已取消";
+    host.querySelectorAll("input,select,textarea,button").forEach(control=>control.disabled=true);
+    preview.replaceChildren();feedback.classList.remove("has-error");feedback.textContent="此操作已取消。如需重新处理，请在聊天中发起新任务。";
+  });
   const label = (text, control, wide = false) => make("label", {className:"office-task-field" + (wide ? " office-task-wide" : "")}, make("span",{text}), control);
   function input(text, value, set, type="text", wide=false) {
     const el = make(type === "textarea" ? "textarea" : "input", type === "textarea" ? {rows:3, "aria-label":text} : {type, "aria-label":text});
@@ -138,7 +144,8 @@ export function officeCardEditor({ draft, catalog, files = [], make, post, onPla
   const typePicker=choice("要执行的操作",action.type,Object.entries(catalog.actions),value=>{action={type:value};render();},"选择操作",true);
   const submit=make("button",{type:"button",className:"btn",text:"生成执行预览"});
   submit.onclick=async()=>{
-    if(sending)return;
+    if(sending || cancelled)return;
+    if(!action.type) {feedback.textContent="请先选择要执行的操作。";feedback.classList.add("has-error");return;}
     const version=revision;
     sending=true;submit.disabled=true;submit.textContent="正在校验…";feedback.textContent="正在校验范围与内容…";
     try {
@@ -152,11 +159,11 @@ export function officeCardEditor({ draft, catalog, files = [], make, post, onPla
       if(result.plan) {
         sync("prepared");
         onPlan(preview,result.plan,attachments.slice(),locked=>{
-          host.querySelectorAll("input,select,textarea,button").forEach(control=>control.disabled=locked);
+          host.querySelectorAll("input,select,textarea,button").forEach(control=>control.disabled=locked||cancelled);
         },state=>sync(state));
       }
     } catch(error) {if(alive() && version===revision)feedback.textContent=onError(error);}
-    finally {sending=false;submit.disabled=false;submit.textContent="生成执行预览";}
+    finally {sending=false;submit.disabled=cancelled;submit.textContent="生成执行预览";}
   };
   const switcher=make("details",{className:"office-task-switch"},make("summary",{text:"更换操作"}),typePicker);
   if(!action.type)switcher.open=true;

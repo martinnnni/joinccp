@@ -94,6 +94,65 @@ test("卡片先出现，补全内容后获得执行授权，缺失范围不默�
   assert.equal((await (await call("execute",{planId:prepared.plan.id,jitToken:prepared.plan.jitToken})).json()).count,2);
   await assert.rejects(call("execute",{planId:prepared.plan.id,jitToken:prepared.plan.jitToken}),{status:409});
 });
+test("不删了直接取消当前用户待确认计划，不调用模型且不能再次执行",async t=>{
+  const {db,call,plan,execute,env}=setup(t);
+  const completed=(await plan({type:"send_notifications",students:[{student:"100011"}],title:"已完成",content:"已发送"})).plan;
+  await execute(completed);
+  const pending=(await plan({type:"delete_students",students:[{student:"100011"}]})).plan;
+  const other=(await plan({type:"delete_students",students:[{student:"100012"}]},admin)).plan;
+  const otherExpiry=db.prepare("SELECT expires_at FROM office_plans WHERE id=?").get(other.id).expires_at;
+  env.DEEPSEEK_API_KEY="";
+  t.mock.method(globalThis,"fetch",()=>{throw new Error("取消不能调用模型");});
+  const result=await (await call("plan",{question:"不删了",editable:true,context:{action:{type:"delete_students",students:[{student:"100011"}]},status:"prepared"}})).json();
+  assert.equal(result.cancelled,true);assert.equal(result.plan,null);assert.doesNotMatch(result.answer,/M-106/);
+  await assert.rejects(execute(pending),e=>[403,409].includes(e.status));
+  assert.equal(db.prepare("SELECT deleted_at FROM users WHERE id=11").get().deleted_at,null);
+  assert.equal(db.prepare("SELECT status FROM office_plans WHERE id=?").get(completed.id).status,"done");
+  assert.equal(db.prepare("SELECT expires_at FROM office_plans WHERE id=?").get(other.id).expires_at,otherExpiry);
+  assert.equal((await (await execute(other,admin)).json()).count,1);
+  assert.equal((await (await call("plan",{question:"算了"})).json()).cancelled,true);
+});
+test("取消与确认竞争时，过期校验在执行加锁时再次生效",async t=>{
+  const {db,env,plan,execute}=setup(t);
+  const pending=(await plan({type:"send_notifications",students:[{student:"100011"}],title:"提醒",content:"不能发出"})).plan;
+  const prepare=env.DB.prepare.bind(env.DB);
+  env.DB.prepare=sql=>{
+    const statement=prepare(sql);
+    if(sql.startsWith("UPDATE office_plans SET status='running'")) {
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{db.prepare("UPDATE office_plans SET expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(pending.id);return run();};
+    }
+    return statement;
+  };
+  await assert.rejects(execute(pending),{status:409});
+  assert.equal(db.prepare("SELECT count(*) AS n FROM notifications").get().n,0);
+});
+test("礼貌回复、口头确认、附件过多与未选操作都不跳错误码",async t=>{
+  const {db,call,env}=setup(t);
+  env.DEEPSEEK_API_KEY="";
+  t.mock.method(globalThis,"fetch",()=>{throw new Error("这些交互不需要模型");});
+  for(const question of ["好的","谢谢","收到","确认","继续","你好"]) {
+    const result=await (await call("plan",{question,editable:true,context:{action:{type:"delete_students",students:[{student:"100011"}]},status:"prepared"}})).json();
+    assert.equal(result.conversationOnly,true);assert.equal(result.plan,null);assert.doesNotMatch(result.answer,/错误代码/);
+  }
+  const missing=await (await call("prepare",{action:{type:""}})).json();
+  assert.match(missing.validationErrors[0],/选择/);
+  const many=await (await call("plan",{question:"上传资料",files:Array.from({length:11},(_,i)=>({name:i+".pdf"}))})).json();
+  assert.match(many.answer,/10 份/);assert.equal(many.plan,null);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM office_plans").get().n,0);
+});
+test("模型偶发空回复重试一次，持续空回复仍保留真实 M-106",async t=>{
+  const {call}=setup(t);let calls=0;
+  t.mock.method(globalThis,"fetch",async()=>{
+    calls++;return Response.json({choices:[{message:{content:calls===1?"":JSON.stringify({reply:"请核对",action:{type:"send_notifications",audience:{classId:2},title:"提醒",content:"请交材料"}})}}]});
+  });
+  const result=await (await call("plan",{editable:true,question:"给甲一班的同学发送一条站内通知，标题提醒，内容请交材料"})).json();
+  assert.equal(calls,2);assert.equal(result.draft.type,"send_notifications");
+  calls=0;
+  t.mock.method(globalThis,"fetch",async()=>{calls++;return Response.json({choices:[{message:{content:""}}]});});
+  await assert.rejects(call("plan",{editable:true,question:"请帮我处理一下上面提到的内容",context:{action:{type:"send_notifications",title:"提醒"},status:"editing"}}),{code:"M-106"});
+  assert.equal(calls,2);
+});
 test("卡片准备仍拒绝越权，学生不能访问目录或准备接口",async t=>{
   const {call,env}=setup(t);
   await assert.rejects(call("prepare",{action:{type:"send_notifications",audience:{classId:3},title:"提醒",content:"测试"}}),{status:403});

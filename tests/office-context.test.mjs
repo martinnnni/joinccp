@@ -1,6 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { officeContextSnapshot, officeHistoryWindow, officeContinuation, officeContextMessage, mergeOfficeFollowup } from "../office-context.js";
+import { officeContextSnapshot, officeHistoryWindow, officeContinuation, officeContextMessage, mergeOfficeFollowup, isOfficeCancellation, officeConversationReply } from "../office-context.js";
+test("acknowledgements and conversational approvals do not pretend to execute",()=>{
+  const context={action:{type:"delete_students"},status:"prepared"};
+  assert.match(officeConversationReply("确认",context),/点击确认/);
+  assert.match(officeConversationReply("继续",null),/没有待确认/);
+  for(const question of ["好的","谢谢","嗯嗯","明白了","你好"])assert.ok(officeConversationReply(question,context));
+  assert.equal(officeConversationReply("确认之后还能撤销吗？",context),null);
+});
+test("cancellation recognises short stop requests without swallowing task changes or questions",()=>{
+  for(const question of ["不删了","不删了。","算了","不用了，谢谢","先不发了","取消刚才的操作","撤销删除","不要删除学生了","cancel it","never mind"]) assert.equal(isOfficeCancellation(question),true,question);
+  for(const question of ["取消班级管理员","取消截止时间","不删除张三，改删李四","如何取消删除？","不要删了，改成更新年级","删除有什么影响"]) assert.equal(isOfficeCancellation(question),false,question);
+});
 test("working memory keeps editable fields and strips credentials and authorization",()=>{
   const context=officeContextSnapshot({action:{type:"send_notifications",audience:{classId:2},title:"提醒",content:"周五交材料",password:"secret",jitToken:"secret",studentsIgnored:[]},status:"prepared",planId:"secret"});
   assert.deepEqual(context,{action:{type:"send_notifications",audience:{classId:2},title:"提醒",content:"周五交材料"},status:"prepared"});

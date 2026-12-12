@@ -10,7 +10,7 @@ import { identifyMessages, parseIdentification, reviewMessages, parseReview, for
 import { isCurrentTimeQuestion, getCurrentTime } from "./mentor-time.js";
 import { officeMessages, parseOfficePlan } from "./office-agent.js";
 import { OFFICE_CARD_LABELS, OFFICE_READ_ACTIONS, officeRequestKind, seedOfficeCard } from "./office-cards.js";
-import { officeHistoryWindow, officeContextSnapshot, officeContinuation, officeContextMessage, mergeOfficeFollowup } from "./office-context.js";
+import { officeHistoryWindow, officeContextSnapshot, officeContinuation, officeContextMessage, mergeOfficeFollowup, isOfficeCancellation, officeConversationReply } from "./office-context.js";
 import { decideAgentPolicy, protectedMentorIntent } from "./agent-policy.js";
 import { FORM_SCHEMA, redactPhone, looksLikeActionRequest, isAccountDeletionRequest, isProxyRequest, studentActionMessages, parseStudentAction } from "./mentor-actions.js";
 
@@ -319,7 +319,7 @@ async function studentRoutes(request, env, path, user) {
   return null;
 }
 
-async function deepSeekContent(env, payload) {
+async function deepSeekContent(env, payload, emptyRetry = true) {
   let response;
   try {
     response = await fetch("https://api.deepseek.com/chat/completions", {
@@ -346,7 +346,10 @@ async function deepSeekContent(env, payload) {
   }
   const data = await response.json().catch(() => ({}));
   const content = data.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !content.trim()) throw mentorFailure("M-106");
+  if (typeof content !== "string" || !content.trim()) {
+    if(emptyRetry) return deepSeekContent(env,payload,false);
+    throw mentorFailure("M-106");
+  }
   return content.trim();
 }
 const shanghaiToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
@@ -1797,6 +1800,7 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/office/catalog" && request.method === "GET") return json({ ok: true, catalog: await officeCatalog(env, user) });
   if (path === "/api/office/prepare" && request.method === "POST") {
     const data = await bodyJson(request);
+    if(!clean(data.action?.type))return json({ok:true,plan:null,validationErrors:["请先选择要执行的操作。"]});
     enforceAgentPolicy(user, "office.tool", audit, data.action?.type);
     const files = Array.isArray(data.files) ? data.files.slice(0, 11).map(f => ({name: clean(f?.name, 150)})) : [];
     try {
@@ -1823,10 +1827,20 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
   if (path === "/api/office/plan" && request.method === "POST") {
     const data = await bodyJson(request);
     const question = clean(data.question, 1000), documentText = clean(data.documentText, 25000);
+    if(isOfficeCancellation(question)) {
+      const now=iso();
+      await env.DB.prepare("UPDATE office_plans SET expires_at=? WHERE user_id=? AND status='pending' AND expires_at>?").bind(now,user.id,now).run();
+      const running=await env.DB.prepare("SELECT COUNT(*) AS count FROM office_plans WHERE user_id=? AND status='running'").bind(user.id).first();
+      audit.action="office_cancel";audit.targets="own pending office plans";
+      return json({ok:true,cancelled:true,plan:null,answer:running?.count ? "已取消待确认操作。正在执行的任务无法通过对话中断，请在工作台核对结果。" : "好的，不继续这项操作了。待确认操作已取消。"});
+    }
     const files = Array.isArray(data.files) ? data.files.slice(0, 11).map(item => ({ name: clean(item?.name, 150) })) : [];
+    if(files.length>10)return json({ok:true,answer:"一次最多处理 10 份附件，请分批选择后再继续。",plan:null,conversationOnly:true});
     const history = officeHistoryWindow(data.history);
     const context = officeContextSnapshot(data.context);
     if (context) enforceAgentPolicy(user,"office.tool",audit,context.action.type);
+    const conversationReply=officeConversationReply(question,context);
+    if(conversationReply && !files.length && !documentText)return json({ok:true,answer:conversationReply,plan:null,conversationOnly:true});
     const continuing = officeContinuation(question,context,history);
     const contextMessage = officeContextMessage(context);
     assert(question || documentText || files.length, "请描述任务或上传文件");
@@ -1905,7 +1919,7 @@ export async function officeRoutes(request, env, path, user, audit = {}) {
       return json({ ok: true, ...result, message: "已保存 " + result.count + " 份文件。" });
     }
     assert(row && row.status === "pending" && row.expires_at > iso(), "操作已执行或已过期，请重新提出任务", 409);
-    const locked = await env.DB.prepare("UPDATE office_plans SET status='running' WHERE id=? AND user_id=? AND status='pending'").bind(planId, user.id).run();
+    const locked = await env.DB.prepare("UPDATE office_plans SET status='running' WHERE id=? AND user_id=? AND status='pending' AND expires_at>?").bind(planId, user.id, iso()).run();
     assert(locked.meta.changes === 1, "操作已在执行中", 409);
     const plan = JSON.parse(row.payload_json);
     audit.action = "office_execute";
