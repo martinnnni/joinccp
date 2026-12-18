@@ -496,7 +496,7 @@ function accountForm(title, includeInvite = false, includeBootstrap = false) {
   const status = includeBootstrap ? "首次配置" : includeInvite ? "凭邀请码注册" : "受邀访问";
   const subtitle = includeBootstrap
     ? "仅首次部署时需要初始化令牌，完成后使用普通登录。"
-    : includeInvite ? "仅辅导员使用管理员提供的一次性邀请码注册。" : "学生首次登录：用户名为学号，初始密码为 cauc+学号；登录后须立即修改。";
+    : includeInvite ? "仅辅导员使用管理员提供的一次性邀请码注册。" : "学生首次登录用户名为学号，初始密码由辅导员或支持团队通知；登录后须立即修改。";
   const card = panel(make("span", { className: "auth-status", text: status }), h(title), make("p", { className: "auth-help", text: subtitle }),
     form,
     includeBootstrap ? null : make("div", { className: "auth-switch" },
