@@ -20,6 +20,7 @@
   "dependencies": {
     "@tesseract.js-data/chi_sim": "^1.0.0",
     "@tesseract.js-data/eng": "^1.0.0",
+    "altcha-lib": "2.10.0",
     "jszip": "^3.10.1",
     "pdfjs-dist": "^6.5.438",
     "tesseract.js": "^7.0.0"

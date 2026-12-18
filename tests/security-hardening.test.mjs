@@ -1,4 +1,5 @@
 import test from "node:test";
+import { device, solveCaptcha } from "./captcha-helper.mjs";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -187,13 +188,13 @@ test("P1-1: 分层截止时间按 班级 > 专业 > 年级 > 全校 生效，且
 });
 
 test("P0-2: 审计日志记录登录失败、改密、文件下载与管理写操作，且拒绝 X-Forwarded-For 伪造 IP", async t => {
-  const { db, tokens, call } = setup(t);
+  const { db, tokens, call, env } = setup(t);
 
   // 登录失败留痕且只认 CF-Connecting-IP，忽略客户端伪造的 X-Forwarded-For
   const badLogin = await call("/api/login", {
     method: "POST",
     headers: { "cf-connecting-ip": "114.114.114.114", "x-forwarded-for": "1.1.1.1" },
-    body: { username: "admin", verifier: "0".repeat(64) }
+    cookie: device, body: { username: "admin", verifier: "0".repeat(64), captcha: await solveCaptcha(env, "login") }
   });
   assert.equal(badLogin.status, 401);
   const failedLog = db.prepare("SELECT * FROM operation_logs WHERE action='login_failed' ORDER BY id DESC LIMIT 1").get();
@@ -224,7 +225,7 @@ test("P0-2: 审计日志记录登录失败、改密、文件下载与管理写�
 });
 
 test("P2-1 & P2-2: 未登录 /api/config 不暴露院系与班长 ID；工作人员会话有效期收紧为 24 小时", async t => {
-  const { tokens, call } = setup(t);
+  const { tokens, call, env } = setup(t);
   const anon = await (await call("/api/config")).json();
   assert.deepEqual(anon.colleges, []);
   assert.deepEqual(anon.grades, []);
@@ -235,10 +236,50 @@ test("P2-1 & P2-2: 未登录 /api/config 不暴露院系与班长 ID；工作人
   assert.ok(authed.classes.length >= 4);
 
   const staffLogin = await call("/api/login", {
-    method: "POST", body: { username: "admin", verifier: "b".repeat(64) }
+    method: "POST", cookie: device, body: { username: "admin", verifier: "b".repeat(64), captcha: await solveCaptcha(env, "login") }
   });
   assert.equal(staffLogin.status, 200);
   assert.match(staffLogin.headers.get("set-cookie"), /Max-Age=86400/);
+});
+
+test("人机验证绑定浏览器和用途，拒绝缺失、篡改、错误解答和并发重放", async t => {
+  const { env, call, db } = setup(t);
+  assert.equal(requestClass("/api/auth/captcha", "POST"), "captcha");
+  const login = (captcha, cookie = device) => call("/api/login", {
+    method: "POST", cookie, body: { username: "admin", verifier: "b".repeat(64), captcha }
+  });
+  const captcha = await solveCaptcha(env, "login");
+  assert.equal((await login(null)).status, 403);
+  assert.equal((await login(captcha, "device=" + "b".repeat(32))).status, 403);
+  const edited = structuredClone(captcha);
+  edited.challenge.parameters.expiresAt += 500;
+  assert.equal((await login(edited)).status, 403);
+  const wrong = structuredClone(captcha);
+  wrong.solution.counter++;
+  assert.equal((await login(wrong)).status, 403);
+  const inviteCode = "d".repeat(48);
+  db.prepare("INSERT INTO invites(code_hash, role, expires_at) VALUES(?,'counselor','2099-12-31')").run(hash(inviteCode));
+  const register = proof => call("/api/register", { method: "POST", cookie: device,
+    body: { inviteCode, captcha: proof, name: "赵老师", username: "newteacher", verifier: "c".repeat(64), salt: "d".repeat(32) } });
+  assert.equal((await register(null)).status, 403);
+  assert.equal((await register(captcha)).status, 403);
+  assert.equal(db.prepare("SELECT count(*) n FROM login_attempts").get().n, 0);
+  const results = await Promise.all([login(captcha), login(captcha)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 403]);
+  assert.equal((await register(await solveCaptcha(env, "register"))).status, 201);
+});
+
+test("错误密码会消耗验证码，过期验证不能用于登录", async t => {
+  const { env, call } = setup(t);
+  const login = (captcha, verifier = "b".repeat(64)) => call("/api/login", {
+    method: "POST", cookie: device, body: { username: "admin", verifier, captcha }
+  });
+  const captcha = await solveCaptcha(env, "login");
+  assert.equal((await login(captcha, "0".repeat(64))).status, 401);
+  assert.equal((await login(captcha)).status, 403);
+  const expiring = await solveCaptcha(env, "login");
+  t.mock.method(Date, "now", () => expiring.challenge.parameters.expiresAt * 1000 + 1);
+  assert.equal((await login(expiring)).status, 403);
 });
 
 test("P0-3: OFFICE_AGENT_ENABLED=false 熔断办公助理", async t => {

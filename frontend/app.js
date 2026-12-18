@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { authCaptcha } from "./auth-captcha.js";
 import officialForms from "../official-forms.json";
 import { extractReviewText, DocumentInputError } from "./file-text.js";
 import { extractRosterText, readStructuredStudentRoster } from "./roster.js";
@@ -448,6 +449,11 @@ function render() {
   if (pendingScroll !== null) window.scrollTo(0, pendingScroll);
 }
 function accountForm(title, includeInvite = false, includeBootstrap = false) {
+  const captcha = includeBootstrap ? null : authCaptcha({
+    make, api, purpose: includeInvite ? "register" : "login",
+    report: message => message ? feedback(form, message) : clearFeedback(form)
+  });
+  const submit = make("button", { type: "submit", className: "btn", text: includeInvite ? "注册" : title });
   const registrationFields = includeInvite ? make("div", { className: "form-grid" },
     field("姓名", "name"),
     field("用户名 / 学号", "username", "text")) : null;
@@ -457,27 +463,34 @@ function accountForm(title, includeInvite = false, includeBootstrap = false) {
     field(includeInvite ? "设置密码" : "密码", "password", "password"),
     includeInvite ? field("邀请码", "inviteCode") : null,
     includeBootstrap ? field("初始化令牌", "bootstrapToken") : null,
-    make("button", { type: "submit", className: "btn", text: title })
+    captcha ? make("div", { className: "auth-actions" }, captcha.button, submit) : submit
   );
   form.addEventListener("submit", async event => {
     event.preventDefault();
+    if (submit.disabled) return;
     const release = busy(form);
+    let submitted = false;
     try {
       const data = formData(form), username = (data.username || "").trim();
       if (!/^[a-zA-Z0-9_.-]{3,40}$/.test(username) || !data.password) throw new Error("请输入有效用户名和密码");
+      const proof = captcha?.read();
       const salt = includeInvite || includeBootstrap ? randomHex(16) : (await api("/api/auth/challenge?username=" + encodeURIComponent(username))).salt;
       const verifier = await derive(data.password, salt);
       const initialPassword = !includeInvite && !includeBootstrap && data.password === "cauc+" + username ? data.password : undefined;
       delete data.password;
       const endpoint = includeBootstrap ? "/api/bootstrap" : includeInvite ? "/api/register" : "/api/login";
-      await post(endpoint, { ...data, username, salt, verifier, initialPassword });
+      submitted = true;
+      await post(endpoint, { ...data, username, salt, verifier, initialPassword, captcha: proof });
       config = await api("/api/config");
       await refreshMe();
       resetMentorPanel();
       const unread = me?.role === "student" && !me.must_change_password ? await refreshUnreadNotifications() : [];
       navigate(me?.must_change_password ? "password" : me?.role === "student" ? "profile" : "admin");
       if (unread.length) notificationPopup(unread);
-    } catch (error) { feedback(form, error.message); }
+    } catch (error) {
+      if (submitted) captcha?.reset(true);
+      feedback(form, error.message);
+    }
     finally { release(); }
   });
   const status = includeBootstrap ? "首次配置" : includeInvite ? "凭邀请码注册" : "受邀访问";
@@ -487,7 +500,7 @@ function accountForm(title, includeInvite = false, includeBootstrap = false) {
   const card = panel(make("span", { className: "auth-status", text: status }), h(title), make("p", { className: "auth-help", text: subtitle }),
     form,
     includeBootstrap ? null : make("div", { className: "auth-switch" },
-      make("span", { text: includeInvite ? "已有账号？" : "辅导员收到了邀请码？" }),
+      make("span", { text: includeInvite ? "已有账号？" : "收到邀请码？" }),
       button(includeInvite ? "返回登录" : "辅导员注册", () => navigate(includeInvite ? "login" : "register"), "linklike")));
   card.classList.add("auth-card");
   const story = authStory();

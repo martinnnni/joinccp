@@ -14,6 +14,7 @@ const mainlandAllowed = loadMainlandGate();
 const maximumBodyBytes = Number(process.env.MAX_BODY_BYTES || 36 * 1024 * 1024);
 const csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'";
 const rateLimits = {
+  captcha: new FixedWindowLimiter({ limit: 60, windowMs: 60000 }),
   asset: new FixedWindowLimiter({ limit: Number(process.env.RATE_ASSET_PER_MINUTE || 1200), windowMs: 60000 }),
   api: new FixedWindowLimiter({ limit: Number(process.env.RATE_API_PER_MINUTE || 600), windowMs: 60000 }),
   mutation: new FixedWindowLimiter({ limit: Number(process.env.RATE_MUTATION_PER_MINUTE || 300), windowMs: 60000 }),

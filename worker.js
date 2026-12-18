@@ -1,4 +1,6 @@
 import { matchesUploadType, maxBatchBytes, maxFileBytes, uploadType } from "./upload-types.js";
+import { createChallenge, randomInt, verifySolution } from "altcha-lib";
+import { deriveKey } from "altcha-lib/algorithms/web/pbkdf2";
 import { watermarkIdentity, watermarkUserId } from "./watermark.js";
 import { retrieve, publicSources, modelMessages, advisoryMessages, reviewStandards, knowledgeCount } from "./rag.js";
 import { mentorConfig } from "./mentor-config.js";
@@ -152,6 +154,30 @@ async function startSession(env, userId, role = "student") {
     .bind(await sha256(token), userId, new Date(Date.now() + maxAge * 1000).toISOString()).run();
   return "session=" + token + "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=" + maxAge;
 }
+const captchaLifetime = 180;
+async function captchaSecret(request, env, purpose) {
+  requireSecret(env);
+  const device = deviceCookie(request);
+  assert(device, "请启用 Cookie 后刷新页面再验证", 403);
+  return hmac(env.AUTH_PEPPER, "captcha:v1:" + purpose + ":" + device);
+}
+
+async function consumeCaptcha(request, env, purpose, proof) {
+  const hmacSignatureSecret = await captchaSecret(request, env, purpose);
+  const { challenge, solution } = proof || {};
+  const invalid = "请重新完成人机验证";
+  assert(typeof challenge?.signature === "string" && validHex(challenge.signature, 64) &&
+    typeof solution?.derivedKey === "string" && validHex(solution.derivedKey, 64) &&
+    Number.isInteger(solution?.counter) && Number.isSafeInteger(challenge?.parameters?.expiresAt), invalid, 403);
+  const result = await verifySolution({ challenge, solution, deriveKey, hmacSignatureSecret }).catch(() => null);
+  assert(result?.verified, invalid, 403);
+  // Atomically spend the signed challenge before checking passwords or invitations.
+  // The existing login_attempts cleanup also removes these short-lived entries.
+  const spent = await env.DB.prepare("INSERT INTO login_attempts(key,count,reset_at) VALUES(?,1,?) ON CONFLICT(key) DO NOTHING")
+    .bind("captcha:" + challenge.signature, new Date(challenge.parameters.expiresAt * 1000).toISOString()).run();
+  assert(spent.meta.changes === 1, invalid, 403);
+}
+
 async function authRoutes(request, env, path, audit, user = null) {
   if (path === "/api/config" && request.method === "GET") {
     const count = await env.DB.prepare("SELECT count(*) AS n FROM users").first();
@@ -165,6 +191,16 @@ async function authRoutes(request, env, path, audit, user = null) {
     const majors = await env.DB.prepare("SELECT id,college_id,grade_id,name FROM majors ORDER BY id").all();
     const classes = await env.DB.prepare("SELECT id,major_id,name,monitor_user_id FROM classes ORDER BY id").all();
     return json({ ok: true, initialized: count.n > 0, colleges: colleges.results, grades: grades.results, majors: majors.results, classes: classes.results, aiEnabled: !!env.DEEPSEEK_API_KEY }, 200, headers);
+  }
+  if (path === "/api/auth/captcha" && request.method === "POST") {
+    const purpose = (await bodyJson(request))?.purpose;
+    assert(purpose === "login" || purpose === "register", "无效的验证场景");
+    const hmacSignatureSecret = await captchaSecret(request, env, purpose);
+    const challenge = await createChallenge({
+      algorithm: "PBKDF2/SHA-256", cost: 4096, counter: randomInt(220),
+      expiresAt: Math.floor(Date.now() / 1000) + captchaLifetime, deriveKey, hmacSignatureSecret
+    });
+    return json({ ok: true, challenge, lifetime: captchaLifetime });
   }
   if (path === "/api/auth/challenge" && request.method === "GET") {
     requireSecret(env);
@@ -192,6 +228,7 @@ async function authRoutes(request, env, path, audit, user = null) {
   if (path === "/api/register" && request.method === "POST") {
     requireSecret(env);
     const data = await bodyJson(request);
+    await consumeCaptcha(request, env, "register", data?.captcha);
     const code = clean(data.inviteCode, 100);
     assert(validHex(data.salt, 32) && validHex(data.verifier, 64) && code.length >= 32, "注册资料无效");
     const invite = await env.DB.prepare("SELECT * FROM invites WHERE code_hash=? AND used_by IS NULL AND expires_at>?")
@@ -221,6 +258,7 @@ async function authRoutes(request, env, path, audit, user = null) {
   if (path === "/api/login" && request.method === "POST") {
     requireSecret(env);
     const data = await bodyJson(request);
+    await consumeCaptcha(request, env, "login", data?.captcha);
     const username = clean(data.username, 40), verifier = clean(data.verifier, 64);
     assert(validName(username) && validHex(verifier, 64), "账号资料无效");
     const limitKey = await loginLimit(env, request, username, true);

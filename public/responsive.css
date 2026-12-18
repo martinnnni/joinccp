@@ -51,6 +51,7 @@ input, select, textarea, button { max-width: 100%; }
   .auth-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .auth-form { margin-top: 22px; }
   .auth-form > .btn { grid-column: 1 / -1; width: 100%; }
+  .auth-actions { grid-column: 1 / -1; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .view-profile, .view-check { grid-template-columns: minmax(0, 1fr); }
   .view-profile > *, .view-check > * { grid-column: 1 !important; }
   .auth-layout .auth-card { padding: 28px var(--page-gutter) 124px !important; }
@@ -200,6 +201,8 @@ input, select, textarea, button { max-width: 100%; }
     margin-top: 22px;
   }
   .auth-form > *, .auth-form .form-grid > *, .auth-form > .btn { grid-column: 1 !important; width: 100%; min-width: 0; }
+  .auth-actions, body[data-page=register] .auth-actions { grid-template-columns: minmax(114px, 1.12fr) minmax(0, 1fr); gap: 12px; }
+  .auth-form .form-grid { margin-top: 0; }
 
   /* iOS 和部分安卓 WebView 在小于 16px 时会放大输入框。 */
   input, select, textarea { font-size: 16px !important; }
