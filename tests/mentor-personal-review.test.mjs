@@ -106,7 +106,8 @@ test("文件检查依次识别表单和查询规范，拒绝伪造原文中的�
     assert.doesNotMatch(logs[0][1], /我志愿加入/);
   } finally { globalThis.fetch = oldFetch; }
   assert.equal(parseReview('{"typos":[{"original":"伪造","suggestion":"改"}],"issues":[]}', text, 3).typos.length, 0);
-  await assert.rejects(mentorRoutes(request("/api/mentor/review", { filename: "file.txt", text }), env, "/api/mentor/review", student), /只支持/);
+  const unsupported=await (await mentorRoutes(request("/api/mentor/review", { filename: "file.txt", text }), env, "/api/mentor/review", student)).json();
+  assert.equal(unsupported.route,"document_input_required");assert.match(unsupported.answer,/支持 Word DOCX 或 PDF/);
 });
 
 test("我是谁：未登录答不知道，登录后答 SQL 档案，英文提问用英文回答", async () => {

@@ -1,5 +1,13 @@
 const bounded = (value, limit) => String(value ?? "").trim().slice(0, limit);
 
+// 外发给外部模型前对常见高敏个人隐私（身份证号、手机号、邮箱）做确定性脱敏。
+export function redactSensitivePii(text) {
+  return String(text ?? "")
+    .replace(/(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g, "[身份证号已脱敏]")
+    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, "[手机号已脱敏]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[邮箱已脱敏]");
+}
+
 export function identifyMessages(filename, text, catalog) {
   const choices = catalog.map(row => ({ id: row.id, name: row.name, stage: row.stage_name }));
   return [

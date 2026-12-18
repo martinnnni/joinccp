@@ -122,7 +122,9 @@ class StaticAssets {
   }
 
   async fetch(request) {
-    const pathname = decodeURIComponent(new URL(request.url).pathname);
+    let pathname;
+    try { pathname = decodeURIComponent(new URL(request.url).pathname); }
+    catch { return new Response("Bad request", { status: 400 }); }
     const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     if (!relative || relative === "_headers" || relative.includes("\0")) return new Response("Not found", { status: 404 });
     let target;
@@ -130,9 +132,13 @@ class StaticAssets {
     catch { return new Response("Not found", { status: 404 }); }
     try {
       const contents = await readFile(target);
+      const ext = extname(target).toLowerCase();
+      const cacheControl = relative === "index.html" ? "no-cache"
+        : [".js", ".css", ".mjs", ".map"].includes(ext) ? "no-cache"
+          : "public, max-age=86400";
       return new Response(contents, { headers: {
-        "content-type": mimeTypes[extname(target).toLowerCase()] || "application/octet-stream",
-        "cache-control": relative === "index.html" ? "no-cache" : "public, max-age=3600"
+        "content-type": mimeTypes[ext] || "application/octet-stream",
+        "cache-control": cacheControl
       } });
     } catch (error) {
       if (error?.code === "ENOENT" || error?.code === "EISDIR") return new Response("Not found", { status: 404 });
@@ -149,6 +155,7 @@ export function applyMigrations(database, migrationsDirectory = join(root, "migr
   )`);
   const applied = new Set(database.prepare("SELECT name FROM d1_migrations").all().map(row => row.name));
   const migrations = readdirSync(migrationsDirectory).filter(name => /^\d+.*\.sql$/.test(name)).sort();
+  database.exec("PRAGMA foreign_keys=OFF");
   for (const name of migrations) {
     if (applied.has(name)) continue;
     const sql = readFileSync(join(migrationsDirectory, name), "utf8");
@@ -162,6 +169,7 @@ export function applyMigrations(database, migrationsDirectory = join(root, "migr
       throw new Error(`迁移 ${name} 失败`, { cause: error });
     }
   }
+  database.exec("PRAGMA foreign_keys=ON");
 }
 
 export function createRuntime() {
@@ -174,10 +182,16 @@ export function createRuntime() {
     FILES: new FileBucket(filesDirectory),
     ASSETS: new StaticAssets(assetsDirectory),
     AUTH_PEPPER: process.env.AUTH_PEPPER || "",
+    WATERMARK_SECRET: process.env.WATERMARK_SECRET || "",
+    JIT_SECRET: process.env.JIT_SECRET || "",
     BOOTSTRAP_TOKEN: process.env.BOOTSTRAP_TOKEN || "",
     DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY || "",
     RAG_MIN_SIMILARITY: process.env.RAG_MIN_SIMILARITY || "0.32",
-    INTENT_MODEL: process.env.INTENT_MODEL || "deepseek-flash"
+    INTENT_MODEL: process.env.INTENT_MODEL || "deepseek-flash",
+    AGENT_ACTIONS_ENABLED: process.env.AGENT_ACTIONS_ENABLED ?? "true",
+    OFFICE_AGENT_ENABLED: process.env.OFFICE_AGENT_ENABLED ?? "true",
+    GUEST_IP_DAILY_LIMIT: process.env.GUEST_IP_DAILY_LIMIT || "",
+    USER_AI_DAILY_LIMIT: process.env.USER_AI_DAILY_LIMIT || ""
   };
   return { env, db, paths: { root, dataDirectory, databasePath, filesDirectory, assetsDirectory } };
 }
