@@ -197,7 +197,8 @@ async function authRoutes(request, env, path, audit, user = null) {
     assert(purpose === "login" || purpose === "register", "无效的验证场景");
     const hmacSignatureSecret = await captchaSecret(request, env, purpose);
     const challenge = await createChallenge({
-      algorithm: "PBKDF2/SHA-256", cost: 4096, counter: randomInt(220),
+      // Fewer Web Crypto round trips on mobile, with the same total work budget.
+      algorithm: "PBKDF2/SHA-256", cost: 16384, counter: randomInt(55),
       expiresAt: Math.floor(Date.now() / 1000) + captchaLifetime, deriveKey, hmacSignatureSecret
     });
     return json({ ok: true, challenge, lifetime: captchaLifetime });
